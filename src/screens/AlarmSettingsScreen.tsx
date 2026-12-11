@@ -1,9 +1,13 @@
-import { useState } from 'react';
-import { Alert, Pressable, ScrollView, Text, TextInput, View } from 'react-native';
+import { useRef, useState } from 'react';
+import { Alert, KeyboardAvoidingView, Platform, Pressable, SafeAreaView, ScrollView, Text, TextInput, View } from 'react-native';
 import type { AlarmSetting, ScheduleEvent } from '../lib/types';
+import type { ScheduleOutcome } from '../lib/notifications';
 import { alarmLabel, newAlarm, OFFSET_OPTIONS, RINGTONES } from '../lib/types';
 import { formatTime12h } from '../lib/parseSchedule';
+import { createSaveGuard } from '../lib/detailForm';
+import { cycleSnoozeMinutes, disableSnooze, enableSnooze } from '../lib/snooze';
 import PrimaryButton from '../components/PrimaryButton';
+import SchedulingStatusBanner from '../components/SchedulingStatusBanner';
 import Toggle from '../components/Toggle';
 import { colors, offsetLabel, offsetShort, radius, shadow, spacing, subtractMinutes } from '../theme';
 
@@ -11,16 +15,25 @@ type Props = {
   event: ScheduleEvent;
   onBack: () => void;
   onSave: (event: ScheduleEvent) => void;
+  /** Latest scheduling outcome — the status is visible from Settings too (C5/S25). */
+  scheduleOutcome?: ScheduleOutcome | null;
 };
 
-const SNOOZE_STEPS = [5, 10, 15, 20];
 const MIN_CUSTOM_OFFSET_MINUTES = 1;
 const MAX_CUSTOM_OFFSET_MINUTES = 1440; // 24 h — beyond this the alarm would fall in the past
 
-export default function AlarmSettingsScreen({ event, onBack, onSave }: Props) {
+export default function AlarmSettingsScreen({ event, onBack, onSave, scheduleOutcome }: Props) {
   const [alarms, setAlarms] = useState<AlarmSetting[]>(event.alarms);
   const [selectedId, setSelectedId] = useState<string | null>(event.alarms[0]?.id ?? null);
   const [customMinutes, setCustomMinutes] = useState('');
+  /** D10/W42: the snooze value remembered when the Toggle turns it
+   * off, so turning it back on restores the cycled value. */
+  const [prevSnooze, setPrevSnooze] = useState<number | null>(null);
+  /** D13/W46: the custom-minutes error, shown inline under the input. */
+  const [customError, setCustomError] = useState<string | null>(null);
+  /** D10/S66: in-flight guard for "Save alarms". */
+  const [saving, setSaving] = useState(false);
+  const saveGuardRef = useRef(createSaveGuard());
 
   const selected = alarms.find((a) => a.id === selectedId) ?? alarms[0];
 
@@ -40,28 +53,53 @@ export default function AlarmSettingsScreen({ event, onBack, onSave }: Props) {
   };
 
   const save = () => {
-    if (alarms.length === 0) {
-      Alert.alert('No alarms', 'Add at least one alarm, or turn the event off from its detail page.');
+    if (!saveGuardRef.current.tryStart()) return;
+    setSaving(true);
+    try {
+      if (alarms.length === 0) {
+        Alert.alert('No alarms', 'Add at least one alarm, or turn the event off from its detail page.');
+        return;
+      }
+      onSave({ ...event, alarms });
+    } finally {
+      saveGuardRef.current.finish();
+      setSaving(false);
+    }
+  };
+
+  /** D13: applies the custom-minutes value, or reports the problem
+   * inline next to the input instead of an Alert. */
+  const applyCustom = () => {
+    const mins = Number(customMinutes);
+    if (!Number.isFinite(mins) || mins < MIN_CUSTOM_OFFSET_MINUTES || mins > MAX_CUSTOM_OFFSET_MINUTES) {
+      setCustomError('Type 1–1440 minutes.');
       return;
     }
-    onSave({ ...event, alarms });
+    setCustomError(null);
+    if (selected) updateAlarm(selected.id, { offsetMinutes: mins });
   };
 
   const cycleSnooze = () => {
     if (!selected) return;
-    const current = selected.snoozeMinutes;
-    const next = SNOOZE_STEPS[(SNOOZE_STEPS.indexOf(current) + 1) % SNOOZE_STEPS.length];
-    updateAlarm(selected.id, { snoozeMinutes: next });
+    updateAlarm(selected.id, { snoozeMinutes: cycleSnoozeMinutes(selected.snoozeMinutes) });
   };
 
   return (
-    <View style={{ flex: 1, backgroundColor: colors.bg }}>
-      <ScrollView contentContainerStyle={{ padding: spacing.lg, paddingBottom: 32 }}>
+    <SafeAreaView style={{ flex: 1, backgroundColor: colors.bg }}>
+      <KeyboardAvoidingView
+        style={{ flex: 1 }}
+        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+      >
+      <ScrollView contentContainerStyle={{ padding: spacing.lg, paddingBottom: 32 }} keyboardShouldPersistTaps="handled">
         <View style={{ flexDirection: 'row', alignItems: 'center' }}>
-          <Pressable onPress={onBack} hitSlop={12} style={{ paddingRight: 12 }}>
+          <Pressable onPress={onBack} hitSlop={12} style={{ paddingRight: 12 }} accessibilityLabel="Back" accessibilityRole="button">
             <Text style={{ fontSize: 20, fontWeight: '700', color: colors.ink }}>{'< '}</Text>
           </Pressable>
           <Text style={{ fontSize: 20, fontWeight: '700', color: colors.ink }}>Alarm settings</Text>
+        </View>
+
+        <View style={{ marginTop: 12 }}>
+          <SchedulingStatusBanner outcome={scheduleOutcome ?? null} />
         </View>
 
         {/* event chip */}
@@ -90,7 +128,7 @@ export default function AlarmSettingsScreen({ event, onBack, onSave }: Props) {
                 key={minutes}
                 disabled={!selected}
                 onPress={() => selected && updateAlarm(selected.id, { offsetMinutes: minutes })}
-                style={{
+                style={({ pressed }) => ({
                   height: 48,
                   minWidth: 56,
                   borderRadius: 24,
@@ -102,7 +140,8 @@ export default function AlarmSettingsScreen({ event, onBack, onSave }: Props) {
                   paddingHorizontal: 14,
                   marginRight: 8,
                   marginBottom: 8,
-                }}
+                  opacity: pressed ? 0.8 : 1,
+                })}
               >
                 <Text
                   style={{ fontSize: 14, fontWeight: isSelected ? '600' : '500', color: isSelected ? colors.white : colors.ink }}
@@ -112,39 +151,19 @@ export default function AlarmSettingsScreen({ event, onBack, onSave }: Props) {
               </Pressable>
             );
           })}
-          <Pressable
-            disabled={!selected}
-            onPress={() => {
-              const mins = Number(customMinutes);
-              if (!Number.isFinite(mins) || mins < MIN_CUSTOM_OFFSET_MINUTES || mins > MAX_CUSTOM_OFFSET_MINUTES) {
-                Alert.alert('Custom time', 'Type 1–1440 minutes.');
-                return;
-              }
-              if (selected) updateAlarm(selected.id, { offsetMinutes: mins });
-            }}
-            style={{
-              height: 48,
-              minWidth: 84,
-              borderRadius: 24,
-              backgroundColor: colors.white,
-              borderWidth: 1,
-              borderColor: colors.line,
-              alignItems: 'center',
-              justifyContent: 'center',
-              paddingHorizontal: 14,
-              marginRight: 8,
-              marginBottom: 8,
-            }}
-          >
-            <Text style={{ fontSize: 14, fontWeight: '500', color: colors.ink }}>Custom</Text>
-          </Pressable>
         </View>
         <View style={{ flexDirection: 'row', alignItems: 'center', marginTop: 4 }}>
           <Text style={{ fontSize: 13, color: colors.muted, marginRight: 8 }}>Custom minutes:</Text>
           <TextInput
             value={customMinutes}
-            onChangeText={(v) => setCustomMinutes(v.replace(/[^0-9]/g, ''))}
+            accessibilityLabel="Custom minutes"
+            onChangeText={(v) => {
+              setCustomMinutes(v.replace(/[^0-9]/g, ''));
+              setCustomError(null);
+            }}
             placeholder="45"
+            returnKeyType="done"
+            onSubmitEditing={applyCustom}
             placeholderTextColor={colors.muted}
             keyboardType="number-pad"
             style={{
@@ -161,6 +180,30 @@ export default function AlarmSettingsScreen({ event, onBack, onSave }: Props) {
           />
           <Text style={{ fontSize: 13, color: colors.muted, marginLeft: 8 }}>min before</Text>
         </View>
+        {customError ? (
+          <Text style={{ fontSize: 13, color: colors.danger, marginTop: 4 }}>{customError}</Text>
+        ) : null}
+        {/* S54: the Custom button sits below the input it acts on. */}
+        <View style={{ marginTop: 12 }}>
+          <Pressable
+            disabled={!selected}
+            onPress={applyCustom}
+            style={({ pressed }) => ({
+              height: 48,
+              minWidth: 84,
+              borderRadius: 24,
+              backgroundColor: colors.white,
+              borderWidth: 1,
+              borderColor: colors.line,
+              alignItems: 'center',
+              justifyContent: 'center',
+              paddingHorizontal: 14,
+              opacity: pressed ? 0.8 : 1,
+            })}
+          >
+            <Text style={{ fontSize: 14, fontWeight: '500', color: colors.ink }}>Custom</Text>
+          </Pressable>
+        </View>
         {selected && (
           <Text style={{ fontSize: 13, color: colors.navy, marginTop: 8 }}>
             Editing the {offsetLabel(selected.offsetMinutes)} alarm — it rings at{' '}
@@ -172,10 +215,39 @@ export default function AlarmSettingsScreen({ event, onBack, onSave }: Props) {
         <Text style={{ fontSize: 16, fontWeight: '700', color: colors.ink, marginTop: 24, marginBottom: 12 }}>
           Multiple alarms
         </Text>
-        {alarms.map((alarm, i) => (
+        {/* S69: with no alarms the empty state is tappable and explains
+        why the controls below are disabled. */}
+        {alarms.length === 0 && (
           <Pressable
+            onPress={addAlarm}
+            accessibilityRole="button"
+            accessibilityLabel="No alarms yet — tap to add one"
+            style={({ pressed }) => ({
+              backgroundColor: colors.card,
+              borderRadius: radius.lg,
+              borderWidth: 1,
+              borderColor: colors.border,
+              padding: 16,
+              marginBottom: 12,
+              alignItems: 'center',
+              opacity: pressed ? 0.85 : 1,
+              ...shadow,
+            })}
+          >
+            <Text style={{ fontSize: 15, fontWeight: '600', color: colors.navy }}>
+              No alarms yet — tap to add one
+            </Text>
+            <Text style={{ fontSize: 13, color: colors.muted, marginTop: 4, textAlign: 'center' }}>
+              The alarm controls below are disabled until there is an alarm to edit.
+            </Text>
+          </Pressable>
+        )}
+        {alarms.map((alarm, i) => (
+          // S59: the card is a View, not a Pressable — the Toggle is a
+          // sibling of the select area, so tapping it never also fires
+          // the card's select handler.
+          <View
             key={alarm.id}
-            onPress={() => setSelectedId(alarm.id)}
             style={{
               backgroundColor: colors.card,
               borderRadius: radius.lg,
@@ -188,24 +260,29 @@ export default function AlarmSettingsScreen({ event, onBack, onSave }: Props) {
               ...shadow,
             }}
           >
-            <View style={{ flex: 1 }}>
+            <Pressable
+              onPress={() => setSelectedId(alarm.id)}
+              accessibilityRole="button"
+              accessibilityLabel={`Select alarm ${i + 1}`}
+              style={({ pressed }) => ({ flex: 1, opacity: pressed ? 0.7 : 1 })}
+            >
               <Text style={{ fontSize: 15, fontWeight: '600', color: colors.ink }}>
                 Alarm {i + 1} · {formatTime12h(subtractMinutes(event.startTime, alarm.offsetMinutes))}
               </Text>
-              <Text style={{ fontSize: 12, color: colors.muted, marginTop: 2 }}>
+              <Text style={{ fontSize: 13, color: colors.muted, marginTop: 2 }}>
                 {offsetLabel(alarm.offsetMinutes)}
               </Text>
-            </View>
+            </Pressable>
             <Toggle
               value={alarm.enabled}
               onChange={(on) => updateAlarm(alarm.id, { enabled: on })}
               label={`Alarm ${i + 1} for ${event.title}`}
             />
-          </Pressable>
+          </View>
         ))}
         <Pressable
           onPress={addAlarm}
-          style={{
+          style={({ pressed }) => ({
             height: 48,
             borderRadius: 24,
             borderWidth: 1.5,
@@ -213,7 +290,8 @@ export default function AlarmSettingsScreen({ event, onBack, onSave }: Props) {
             borderStyle: 'dashed',
             alignItems: 'center',
             justifyContent: 'center',
-          }}
+            opacity: pressed ? 0.8 : 1,
+          })}
         >
           <Text style={{ fontSize: 14, fontWeight: '600', color: colors.navy }}>+ Add another alarm</Text>
         </Pressable>
@@ -229,7 +307,7 @@ export default function AlarmSettingsScreen({ event, onBack, onSave }: Props) {
               key={tone.id}
               disabled={!selected}
               onPress={() => selected && updateAlarm(selected.id, { ringtoneId: tone.id })}
-              style={{
+              style={({ pressed }) => ({
                 backgroundColor: colors.card,
                 borderRadius: radius.lg,
                 borderWidth: 1,
@@ -239,12 +317,13 @@ export default function AlarmSettingsScreen({ event, onBack, onSave }: Props) {
                 flexDirection: 'row',
                 alignItems: 'center',
                 justifyContent: 'space-between',
+                opacity: pressed ? 0.85 : 1,
                 ...shadow,
-              }}
+              })}
             >
               <View>
                 <Text style={{ fontSize: 15, fontWeight: '600', color: colors.ink }}>{tone.name}</Text>
-                <Text style={{ fontSize: 12, color: colors.muted, marginTop: 2 }}>Built-in</Text>
+                <Text style={{ fontSize: 13, color: colors.muted, marginTop: 2 }}>Built-in</Text>
               </View>
               {isSelected && <Text style={{ fontSize: 16, fontWeight: '700', color: colors.navy }}>✓</Text>}
             </Pressable>
@@ -288,12 +367,23 @@ export default function AlarmSettingsScreen({ event, onBack, onSave }: Props) {
         >
           <Text style={{ fontSize: 15, fontWeight: '600', color: colors.ink }}>Snooze</Text>
           <View style={{ flexDirection: 'row', alignItems: 'center' }}>
-            <Pressable onPress={cycleSnooze} disabled={!selected} hitSlop={8} style={{ paddingHorizontal: 8 }}>
-              <Text style={{ fontSize: 12, color: colors.navy }}>{selected ? `${selected.snoozeMinutes} min — tap to change` : ''}</Text>
+            <Pressable onPress={cycleSnooze} disabled={!selected} hitSlop={8} style={({ pressed }) => ({ paddingHorizontal: 8, opacity: pressed ? 0.7 : 1 })}>
+              <Text style={{ fontSize: 13, color: colors.navy }}>{selected ? `${selected.snoozeMinutes} min — tap to change` : ''}</Text>
             </Pressable>
             <Toggle
               value={(selected?.snoozeMinutes ?? 0) > 0}
-              onChange={(on) => selected && updateAlarm(selected.id, { snoozeMinutes: on ? 10 : 0 })}
+              onChange={(on) => {
+                if (!selected) return;
+                if (on) {
+                  // W42: re-enable restores the value remembered at
+                  // turn-off (e.g. a cycled 15), never a hardcoded 10.
+                  updateAlarm(selected.id, { snoozeMinutes: enableSnooze(prevSnooze) });
+                } else {
+                  const { stored } = disableSnooze(selected.snoozeMinutes);
+                  setPrevSnooze(stored);
+                  updateAlarm(selected.id, { snoozeMinutes: 0 });
+                }
+              }}
               label="Snooze"
             />
           </View>
@@ -309,17 +399,20 @@ export default function AlarmSettingsScreen({ event, onBack, onSave }: Props) {
           }}
         >
           <Text style={{ fontSize: 13, fontWeight: '600', color: colors.ink }}>
-            Rings on Silent &amp; Do Not Disturb
+            Rings on Silent — Do Not Disturb not guaranteed
           </Text>
-          <Text style={{ fontSize: 11, color: colors.ink, marginTop: 4 }}>
-            Keep your phone on — alarms can&apos;t ring when it is off.
+          <Text style={{ fontSize: 13, color: colors.ink, marginTop: 4 }}>
+            The alarm channel asks to bypass Do Not Disturb, but the app has not been granted DND access — on
+            Android 12+, alarms are best-effort and Doze can delay them. Keep your phone on — alarms can&apos;t ring
+            when it is off.
           </Text>
         </View>
 
         <View style={{ marginTop: 20 }}>
-          <PrimaryButton title="Save alarms" onPress={save} />
+          <PrimaryButton title={saving ? 'Saving…' : 'Save alarms'} onPress={save} disabled={saving} />
         </View>
       </ScrollView>
-    </View>
+      </KeyboardAvoidingView>
+    </SafeAreaView>
   );
 }

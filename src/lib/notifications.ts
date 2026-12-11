@@ -23,14 +23,17 @@
 // so alarms also show while the app is in the foreground.
 
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { computeAlarmTimes, isPastEvent } from './alarmTimes';
+import { computeAlarmTimes } from './alarmTimes';
+import { MS_PER_MINUTE } from './constants';
 import { formatTime12h } from './parseSchedule';
+import { recordSchedulingOutcome } from './outcomeLog';
+import { MAX_SNOOZE_MINUTES } from './validateEvent';
 import { runExclusive } from './storage';
 import { alarmLabel } from './types';
 import type { AlarmSetting, ScheduleEvent } from './types';
 
 export const ALARM_CHANNEL_ID = 'alarms';
-const NOTIFICATION_IDS_KEY = '@schedule-alarm/notification-ids/v1';
+export const NOTIFICATION_IDS_KEY = '@schedule-alarm/notification-ids/v1';
 
 type EventNotificationIds = Record<string, string[]>;
 
@@ -48,13 +51,34 @@ type NativeModules = {
   Platform: typeof import('react-native').Platform;
 };
 
-let nativeModules: Promise<NativeModules> | null = null;
+/**
+ * Cached lazy loader (R5-A8/W55): loads once, and resets the cache on
+ * rejection — a transient load failure must not poison the session, so
+ * the next attempt retries instead of reusing the rejection. Exported
+ * for the unit test, which drives it with an injected loader (the real
+ * loader below passes the native imports; no bridge is mocked).
+ */
+export function createCachedLoader<T>(load: () => Promise<T>): () => Promise<T> {
+  let cached: Promise<T> | null = null;
+  return () => {
+    cached ??= load();
+    void cached.catch(() => {
+      cached = null;
+    });
+    return cached;
+  };
+}
+
+const loadNativeModules = createCachedLoader(async (): Promise<NativeModules> => {
+  const [Notifications, reactNative] = await Promise.all([
+    import('expo-notifications'),
+    import('react-native'),
+  ]);
+  return { Notifications, Platform: reactNative.Platform };
+});
 
 function getNativeModules(): Promise<NativeModules> {
-  nativeModules ??= Promise.all([import('expo-notifications'), import('react-native')]).then(
-    ([Notifications, reactNative]) => ({ Notifications, Platform: reactNative.Platform }),
-  );
-  return nativeModules;
+  return loadNativeModules();
 }
 
 /**
@@ -81,7 +105,9 @@ export function sanitizeIdMap(parsed: unknown): EventNotificationIds {
  * the in-flight event's partial ids recorded, so the alarms already
  * scheduled for it can be cancelled later instead of ringing orphaned.
  * With no partial ids there is nothing to record and the map is
- * returned unchanged.
+ * returned unchanged. R5-A10 (S7): an id already in the map is the
+ * first copy's entry — a second iteration for the same id never
+ * overwrites it.
  */
 export function withPartialEventIds(
   map: EventNotificationIds,
@@ -89,6 +115,7 @@ export function withPartialEventIds(
   ids: string[],
 ): EventNotificationIds {
   if (ids.length === 0) return map;
+  if (Object.prototype.hasOwnProperty.call(map, eventId)) return map;
   return { ...map, [eventId]: ids };
 }
 
@@ -112,54 +139,114 @@ export function unrecordedPartialCount(
 }
 
 /**
+ * Pure dirty-check for a reconcile pass (R5-A7/W31): true when the pass
+ * has anything to do — an OS id with no map record (orphan), a recorded
+ * id missing from the OS (stale), a map entry for a deleted event, or
+ * any event whose recorded count differs from what the plan wants
+ * (missing or extra recordings). False means the OS list, the map, and
+ * the plan already agree, so the pass can return without the
+ * cancel/schedule loops. The single OS read-back that feeds this check
+ * is the only bridge call a clean pass makes (S3: no second read-back
+ * inside the pass).
+ */
+export function reconcileIsDirty(
+  osIds: string[],
+  map: EventNotificationIds,
+  events: ScheduleEvent[],
+  now: Date = new Date(),
+): boolean {
+  const osSet = new Set(osIds);
+  const mappedSet = new Set(Object.values(map).flat());
+  if (osSet.size !== mappedSet.size) return true;
+  for (const id of osSet) {
+    if (!mappedSet.has(id)) return true;
+  }
+  const eventIds = new Set(events.map((event) => event.id));
+  for (const key of Object.keys(map)) {
+    if (!eventIds.has(key)) return true;
+  }
+  for (const event of events) {
+    if ((map[event.id] ?? []).length !== computeAlarmTimes(event, now).length) return true;
+  }
+  return false;
+}
+
+/**
  * Pure orphan diff: returns every OS scheduled notification id that
  * appears in no value of the stored id-map. Every notification this
  * app creates is an alarm id, so there is no legitimate unknown id to
  * preserve — an id with no map record is an orphan to cancel.
+ * Ids in `inFlightIds` — produced by the OS for a save whose queue
+ * entry has not recorded them yet — are live, never orphans (R5-A1):
+ * healing them would cancel an alarm the save is about to record.
  */
-export function findOrphanIds(osIds: string[], map: EventNotificationIds): string[] {
+export function findOrphanIds(
+  osIds: string[],
+  map: EventNotificationIds,
+  inFlightIds: string[] = [],
+): string[] {
   const known = new Set(Object.values(map).flat());
-  return osIds.filter((id) => !known.has(id));
+  const inFlight = new Set(inFlightIds);
+  return osIds.filter((id) => !known.has(id) && !inFlight.has(id));
 }
 
 /**
  * OS read-back seam: returns the identifiers of every notification
- * currently scheduled in the OS. Never throws — `[]` on web or any
- * error. Not called from any node test (native-bridge boundary).
+ * currently scheduled in the OS. Throws on any error (R5-A2) — a
+ * failure is surfaced to the caller, never swallowed into `[]`,
+ * because `[]` means "nothing scheduled" and would let reconcile heal
+ * live alarms it cannot see. `[]` on web only (no OS schedule there).
+ * Not called from any node test except the surfacing test (the native
+ * import itself rejects under node — the bridge boundary).
  */
 export async function getOsScheduledNotificationIds(): Promise<string[]> {
-  try {
-    const native = await getNativeModules();
-    if (native.Platform.OS === 'web') return [];
-    const list = await native.Notifications.getAllScheduledNotificationsAsync();
-    return list.map((n) => n.identifier);
-  } catch {
-    return [];
-  }
+  const native = await getNativeModules();
+  if (native.Platform.OS === 'web') return [];
+  const list = await native.Notifications.getAllScheduledNotificationsAsync();
+  return list.map((n) => n.identifier);
 }
 
-async function readIdMap(): Promise<EventNotificationIds> {
+/**
+ * Outcome of reading the stored id-map (R5-A5). `'ok'` carries the
+ * (sanitised) map; `'unreadable'` means the stored JSON is unparseable
+ * or the read itself threw — the caller must heal via the OS read-back
+ * before acting, and must never silently treat it as an empty map: an
+ * empty map would orphan every live alarm the corrupt record used to
+ * cover. `repaired` says sanitising dropped something, so the caller
+ * writes the repaired map back.
+ */
+export type IdMapRead =
+  | { status: 'ok'; map: EventNotificationIds; repaired: boolean }
+  | { status: 'unreadable' };
+
+/** Pure id-map parse: the tested seam for R5-A5. Never throws. */
+export function parseIdMap(raw: string | null): IdMapRead {
+  if (!raw) return { status: 'ok', map: {}, repaired: false };
+  let parsed: unknown;
   try {
-    const raw = await AsyncStorage.getItem(NOTIFICATION_IDS_KEY);
-    if (!raw) return {};
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(raw);
-    } catch {
-      // Unparseable stored JSON: repair by clearing the map.
-      await writeIdMap({});
-      return {};
-    }
-    const clean = sanitizeIdMap(parsed);
-    if (JSON.stringify(clean) !== JSON.stringify(parsed)) {
-      // Sanitizing dropped something: write the repaired map back so
-      // the corrupt entries are gone for good. Best-effort, never throws.
-      await writeIdMap(clean);
-    }
-    return clean;
+    parsed = JSON.parse(raw);
   } catch {
-    return {};
+    return { status: 'unreadable' };
   }
+  const clean = sanitizeIdMap(parsed);
+  return { status: 'ok', map: clean, repaired: JSON.stringify(clean) !== JSON.stringify(parsed) };
+}
+
+export async function readIdMap(): Promise<IdMapRead> {
+  let raw: string | null;
+  try {
+    raw = await AsyncStorage.getItem(NOTIFICATION_IDS_KEY);
+  } catch {
+    return { status: 'unreadable' };
+  }
+  const result = parseIdMap(raw);
+  if (result.status === 'ok' && result.repaired) {
+    // Sanitizing dropped something: write the repaired map back so
+    // the corrupt entries are gone for good. Best-effort, never throws.
+    // Never on 'unreadable': an unreadable map is never cleared.
+    await writeIdMap(result.map);
+  }
+  return result;
 }
 
 /**
@@ -178,17 +265,22 @@ async function writeIdMap(map: EventNotificationIds): Promise<boolean> {
   }
 }
 
-/** Records one event's notification ids through the shared write queue. */
+/** Records one event's notification ids through the shared write queue.
+ * Returns false when the map is unreadable (R5-A5) — writing a
+ * single-entry map over a corrupt record would orphan every live alarm
+ * the record used to cover — so the caller reports, never overwrites. */
 async function recordEventIds(eventId: string, ids: string[]): Promise<boolean> {
   return runExclusive(async () => {
-    const map = await readIdMap();
+    const read = await readIdMap();
+    if (read.status === 'unreadable') return false;
+    const map = read.map;
     map[eventId] = ids;
     return writeIdMap(map);
   });
 }
 
-async function ensureAlarmChannel(native: NativeModules): Promise<void> {
-  if (native.Platform.OS !== 'android') return;
+async function ensureAlarmChannel(native: NativeModules): Promise<boolean> {
+  if (native.Platform.OS !== 'android') return true;
   try {
     await native.Notifications.setNotificationChannelAsync(ALARM_CHANNEL_ID, {
       name: 'Alarms',
@@ -200,18 +292,30 @@ async function ensureAlarmChannel(native: NativeModules): Promise<void> {
       // Do Not Disturb access to the app in system settings.
       bypassDnd: true,
     });
+    return true;
   } catch {
-    // Channel setup failing must not crash scheduling.
+    // R5-A8 (W56): channel setup failing must not crash scheduling —
+    // but the caller now surfaces it in the outcome instead of
+    // silently succeeding.
+    return false;
+  }
+}
+
+/** Permission outcome (R5-A8/S68): a throw is `transient`, never
+ * `false`-as-denied — the caller must retry, not go change settings. */
+export type PermissionStatus = 'granted' | 'denied' | 'transient';
+
+export async function checkPermission(native: NativeModules): Promise<PermissionStatus> {
+  try {
+    const { status } = await native.Notifications.getPermissionsAsync();
+    return status === 'granted' ? 'granted' : 'denied';
+  } catch {
+    return 'transient';
   }
 }
 
 async function hasPermission(native: NativeModules): Promise<boolean> {
-  try {
-    const { status } = await native.Notifications.getPermissionsAsync();
-    return status === 'granted';
-  } catch {
-    return false;
-  }
+  return (await checkPermission(native)) === 'granted';
 }
 
 /** Asks the user for notification permission. Returns true if granted. */
@@ -235,7 +339,52 @@ export type ScheduleOutcome = {
   status: 'ok' | 'denied' | 'failed';
   scheduled: number;
   skippedPast: number;
+  /** Wholly-past events seen in this pass (R5-A4: reported whenever
+   * non-zero, not only when nothing scheduled). */
+  pastEvents?: number;
+  /** The OS read-back threw, so the pass ran on unknown state (R5-A2). */
+  readBackFailed?: boolean;
+  /** Total pending OS notifications seen by the read-back (R5-A2/S9). */
+  osPendingCount?: number;
+  /** The id-map write failed, so scheduled ids were never recorded
+   * (R5-A3): the reported `scheduled` count is 0 for those ids. */
+  mapWriteFailed?: boolean;
+  /** The alarm channel could not be set up (R5-A8/W56): scheduling
+   * went ahead, but the outcome says so instead of silent success. */
+  channelFailed?: boolean;
+  /** The permission check itself threw (R5-A8/S68): transient, not a
+   * denial — retry instead of sending the user to Settings. */
+  permissionTransient?: boolean;
 };
+
+/**
+ * User-facing copy for a scheduling outcome (R5-C5/S13): one place
+ * owns the message, so the Alert in App and the status banner say the
+ * same true thing. `null` means nothing to tell the user (ok). A
+ * partial failure — `scheduled > 0` with status `'failed'` — says
+ * "some alarms are set", never "none set" and never "all set".
+ */
+export function schedulingOutcomeCopy(
+  outcome: ScheduleOutcome,
+): { title: string; message: string } | null {
+  if (outcome.status === 'ok') return null;
+  if (outcome.status === 'denied') {
+    return {
+      title: 'Alarm not set',
+      message: 'Alarms are off — notifications are denied. Turn them on in Settings, then try again.',
+    };
+  }
+  if (outcome.scheduled > 0) {
+    return {
+      title: 'Some alarms set',
+      message: 'Some alarms are set, but not all of them — try again.',
+    };
+  }
+  return {
+    title: 'Alarm not set',
+    message: 'An alarm could not be scheduled — try again.',
+  };
+}
 
 /**
  * Pure outcome rule, the tested seam: an error is always 'failed' (and
@@ -252,17 +401,63 @@ export function summariseScheduling(args: {
   skippedPast: number;
   pastEvents?: number;
   error?: unknown;
+  /** R5-A2: the OS read-back failed — the outcome is 'failed' and
+   * nothing may be relied on as scheduled. */
+  readBackFailed?: boolean;
+  /** R5-A2/S9: total pending OS notifications from the read-back. */
+  osPendingCount?: number;
+  /** R5-A8/S68: how the permission check resolved — `transient` is a
+   * retryable failure, never a denial. */
+  permissionStatus?: PermissionStatus;
+  /** R5-A8/W56: the alarm channel could not be set up. */
+  channelFailed?: boolean;
 }): ScheduleOutcome {
+  const withCount = (outcome: ScheduleOutcome): ScheduleOutcome => {
+    // Optional fields are only attached when measured, so existing
+    // exact-shape assertions on the base outcome keep passing.
+    if (args.osPendingCount !== undefined) outcome.osPendingCount = args.osPendingCount;
+    // R5-A4: the past-event count is reported whenever it is non-zero,
+    // not only when nothing scheduled — a live schedule must not mask
+    // the past events in the same pass.
+    if ((args.pastEvents ?? 0) > 0) outcome.pastEvents = args.pastEvents;
+    if (args.channelFailed) outcome.channelFailed = true;
+    return outcome;
+  };
   if (args.error !== undefined) {
-    return { status: 'failed', scheduled: 0, skippedPast: args.skippedPast };
+    return withCount({ status: 'failed', scheduled: 0, skippedPast: args.skippedPast });
+  }
+  if (args.readBackFailed) {
+    return withCount({
+      status: 'failed',
+      scheduled: 0,
+      skippedPast: args.skippedPast,
+      readBackFailed: true,
+    });
+  }
+  if (args.permissionStatus === 'transient') {
+    return withCount({
+      status: 'failed',
+      scheduled: 0,
+      skippedPast: args.skippedPast,
+      permissionTransient: true,
+    });
   }
   if (!args.granted) {
-    return { status: 'denied', scheduled: 0, skippedPast: args.skippedPast };
+    return withCount({ status: 'denied', scheduled: 0, skippedPast: args.skippedPast });
   }
   if (args.scheduled === 0 && (args.skippedPast > 0 || (args.pastEvents ?? 0) > 0)) {
-    return { status: 'failed', scheduled: 0, skippedPast: args.skippedPast };
+    return withCount({ status: 'failed', scheduled: 0, skippedPast: args.skippedPast });
   }
-  return { status: 'ok', scheduled: args.scheduled, skippedPast: args.skippedPast };
+  return withCount({ status: 'ok', scheduled: args.scheduled, skippedPast: args.skippedPast });
+}
+
+/**
+ * Pure count rule for a failed id-map write (R5-A3): ids that were
+ * scheduled but never recorded count as 0 — only recorded ids may be
+ * reported as scheduled. A successful write reports the ids as-is.
+ */
+export function reportedPartialCount(scheduled: number, mapWriteOk: boolean): number {
+  return mapWriteOk ? scheduled : 0;
 }
 
 /**
@@ -278,8 +473,21 @@ export function summarisePartialFailure(args: {
   granted: boolean;
   scheduled: number;
   skippedPast: number;
+  /** R5-A3: the (catch-path) map write-back failed, so the ids in
+   * `scheduled` were never recorded — the caller already downgraded
+   * the count to 0 via `reportedPartialCount`; the flag says why. */
+  mapWriteFailed?: boolean;
+  /** R5-A8/W56: the alarm channel could not be set up. */
+  channelFailed?: boolean;
 }): ScheduleOutcome {
-  return { status: 'failed', scheduled: args.scheduled, skippedPast: args.skippedPast };
+  const outcome: ScheduleOutcome = {
+    status: 'failed',
+    scheduled: args.scheduled,
+    skippedPast: args.skippedPast,
+  };
+  if (args.mapWriteFailed) outcome.mapWriteFailed = true;
+  if (args.channelFailed) outcome.channelFailed = true;
+  return outcome;
 }
 
 /** Pure reconcile plan: how many alarms the forward window wants, how
@@ -297,27 +505,53 @@ export interface ReconcilePlan {
   pastEvents: number;
 }
 
+/** Pure plan for one event (R5-A9/S2/S42): exactly ONE expansion —
+ * the forward-window list from the start of today. `scheduled` is
+ * filtered from that same list (ring time after `now`), never a second
+ * expansion, and `pastEvent` is derived from those two counts — the
+ * old code expanded 3–4× per event (`computeAlarmTimes` twice plus
+ * `isPastEvent`'s own expansion, plus the past check re-expanding).
+ * Alarms whose ring time fell before today started belong to
+ * yesterday's plan, not this window's, so they are not counted. */
+export interface EventPlan {
+  /** Alarms the forward window wants (scheduled + skipped-past). */
+  wanted: number;
+  /** Alarms still in the future, so actually schedulable. */
+  scheduled: number;
+  /** True when the event has at least one enabled alarm, zero future
+   * alarm times, and zero alarm times in the forward window from
+   * today — wholly past, outside the window. */
+  pastEvent: boolean;
+}
+
+export function planOneEvent(event: ScheduleEvent, now: Date = new Date()): EventPlan {
+  const dayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const times = computeAlarmTimes(event, dayStart);
+  const scheduled = times.filter(({ at }) => at.getTime() > now.getTime()).length;
+  const hasEnabledAlarm = event.alarms.some((alarm) => alarm.enabled);
+  return {
+    wanted: times.length,
+    scheduled,
+    pastEvent: hasEnabledAlarm && scheduled === 0 && times.length === 0,
+  };
+}
+
 /**
- * Pure plan for one reconcile pass. The window is the same window
- * `computeAlarmTimes` uses, counted twice — once from the start of today
- * (everything the window wants) and once from `now` (what is still
- * schedulable). Alarms whose ring time fell before today started belong
- * to yesterday's plan, not this window's, so they are not counted.
+ * Pure plan for one reconcile pass: the sum of one `planOneEvent` per
+ * event. `skippedPast` is wanted minus scheduled.
  */
 export function planReconciliation(
   events: ScheduleEvent[],
   now: Date = new Date(),
 ): ReconcilePlan {
-  const dayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
   let wanted = 0;
   let scheduled = 0;
   let pastEvents = 0;
   for (const event of events) {
-    wanted += computeAlarmTimes(event, dayStart).length;
-    scheduled += computeAlarmTimes(event, now).length;
-    if (isPastEvent(event, now) && computeAlarmTimes(event, dayStart).length === 0) {
-      pastEvents += 1;
-    }
+    const one = planOneEvent(event, now);
+    wanted += one.wanted;
+    scheduled += one.scheduled;
+    if (one.pastEvent) pastEvents += 1;
   }
   return { wanted, scheduled, skippedPast: wanted - scheduled, pastEvents };
 }
@@ -342,44 +576,200 @@ async function scheduleOneAlarm(
 }
 
 /**
+ * The one cancel loop (R5-A6/S45): cancels each id, best-effort per id
+ * — one stale id must not block the rest. Every cancel site calls this
+ * instead of carrying its own copy of the loop.
+ */
+async function cancelNotificationIds(native: NativeModules, ids: string[]): Promise<void> {
+  for (const id of ids) {
+    try {
+      await native.Notifications.cancelScheduledNotificationAsync(id);
+    } catch {
+      // One stale id must not block the rest.
+    }
+  }
+}
+
+/**
+ * Cancels the ids recorded for one event and drops its map entry.
+ * Caller holds the shared queue and writes the map afterwards — never
+ * a nested `runExclusive`.
+ */
+async function cancelRecordedIdsLocked(
+  native: NativeModules,
+  map: EventNotificationIds,
+  eventId: string,
+): Promise<void> {
+  await cancelNotificationIds(native, map[eventId] ?? []);
+  delete map[eventId];
+}
+
+/**
+ * Heals orphans, schedules fresh ids for one event, and writes the map.
+ * Caller holds the shared queue and passes a readable map. Returns
+ * whether the map write succeeded. The ids scheduled in this entry are
+ * passed as in-flight to the orphan diff, never orphans (R5-A1).
+ */
+async function scheduleFreshLocked(
+  native: NativeModules,
+  event: ScheduleEvent,
+  map: EventNotificationIds,
+  ids: string[],
+): Promise<boolean> {
+  // S11: heal on the save path too — an orphan left by a crashed save
+  // is cancelled here, before fresh ids are scheduled. Permission was
+  // already checked by the caller, so healing never runs while denied.
+  const osIds = await getOsScheduledNotificationIds();
+  await cancelNotificationIds(native, findOrphanIds(osIds, map, ids));
+  for (const { alarm, at } of computeAlarmTimes(event)) {
+    ids.push(await scheduleOneAlarm(native, event, alarm, at));
+  }
+  map[event.id] = ids;
+  return writeIdMap(map);
+}
+
+/**
  * Schedules one local notification per enabled alarm, at its computed
  * time. Returns a truthful outcome: 'denied' when permission is not
  * granted (nothing scheduled), 'failed' when scheduling — or recording
  * the ids — fails, 'ok' with the count scheduled. Past times are
  * counted in `skippedPast`, never silently dropped. No-op on web
  * ('denied').
+ *
+ * `cancelFirst` (R5-A6/W22) makes this a reschedule: the event's old
+ * ids are cancelled inside the SAME queue entry as the fresh schedule,
+ * so no second reschedule can interleave between cancel and schedule.
  */
-export async function scheduleEventAlarms(event: ScheduleEvent): Promise<ScheduleOutcome> {
-  const plan = planReconciliation([event]);
+async function scheduleWithOptionalCancel(
+  event: ScheduleEvent,
+  cancelFirst: boolean,
+): Promise<ScheduleOutcome> {
   let granted = false;
+  let channelFailed = false;
+  // R5-A9: the plan's skipped-past count, hoisted so the catch below
+  // can report it when the plan was computed — 0 when the plan never
+  // ran (denied/transient return before any expansion, S4).
+  let skippedPast = 0;
   const ids: string[] = [];
   try {
     const native = await getNativeModules();
     if (native.Platform.OS === 'web') {
-      return summariseScheduling({ granted: false, scheduled: 0, skippedPast: plan.skippedPast, pastEvents: plan.pastEvents });
+      return summariseScheduling({ granted: false, scheduled: 0, skippedPast: 0 });
     }
-    granted = await hasPermission(native);
+    // R5-A8 (S68): a throwing permission check is transient, never
+    // denied — the outcome says retry, not "go to Settings".
+    const permission = await checkPermission(native);
+    if (permission === 'transient') {
+      return summariseScheduling({
+        granted: false,
+        scheduled: 0,
+        skippedPast: 0,
+        permissionStatus: 'transient',
+      });
+    }
+    granted = permission === 'granted';
     if (!granted) {
-      return summariseScheduling({ granted: false, scheduled: 0, skippedPast: plan.skippedPast, pastEvents: plan.pastEvents });
+      return summariseScheduling({ granted: false, scheduled: 0, skippedPast: 0 });
     }
-    await ensureAlarmChannel(native);
-    for (const { alarm, at } of computeAlarmTimes(event)) {
-      ids.push(await scheduleOneAlarm(native, event, alarm, at));
-    }
-    const mapOk = await recordEventIds(event.id, ids);
+    // R5-A9: the plan is computed once, after the permission check,
+    // inside the try — denied never pays for plan expansion (S4), and
+    // a throwing plan lands in the catch below as a failed outcome
+    // (S28) instead of escaping.
+    const plan = planReconciliation([event]);
+    skippedPast = plan.skippedPast;
+    channelFailed = !(await ensureAlarmChannel(native));
+    // R5-A1: the whole schedule loop — heal, schedule, record — runs
+    // inside one shared-queue entry (the same queue reconcile uses),
+    // so no reconcile can interleave between scheduling an id and
+    // recording it and heal it as an orphan. Never a nested
+    // runExclusive: the map is read/written directly inside this entry.
+    let mapOk = false;
+    await runExclusive(async () => {
+      const read = await readIdMap();
+      let map: EventNotificationIds;
+      if (read.status === 'unreadable') {
+        // R5-A5: heal via the OS read-back before acting on the
+        // unreadable map — the stored record is gone, so every OS id
+        // is unattributable: cancel them all, then the fresh schedule
+        // below rebuilds this event (other events are rebuilt by the
+        // next reconcile). Permission was already checked above, so
+        // healing never runs while denied.
+        await cancelNotificationIds(native, await getOsScheduledNotificationIds());
+        map = {};
+      } else {
+        map = read.map;
+        if (cancelFirst) {
+          await cancelRecordedIdsLocked(native, map, event.id);
+        }
+      }
+      mapOk = await scheduleFreshLocked(native, event, map, ids);
+    });
     if (!mapOk) {
-      return summarisePartialFailure({ granted, scheduled: ids.length, skippedPast: plan.skippedPast });
+      // R5-A3: the ids were scheduled but never recorded — report 0,
+      // not `ids.length`, with the distinct reason. The next save
+      // retries, and its heal step (above) cancels this unrecorded set
+      // first (S12), so the retry cannot duplicate.
+      return summarisePartialFailure({
+        granted,
+        scheduled: reportedPartialCount(ids.length, mapOk),
+        skippedPast: plan.skippedPast,
+        mapWriteFailed: true,
+        channelFailed: channelFailed ? true : undefined,
+      });
     }
-    return summariseScheduling({ granted, scheduled: ids.length, skippedPast: plan.skippedPast, pastEvents: plan.pastEvents });
+    return summariseScheduling({
+      granted,
+      scheduled: ids.length,
+      skippedPast: plan.skippedPast,
+      pastEvents: plan.pastEvents,
+      channelFailed: channelFailed ? true : undefined,
+    });
   } catch (error) {
     // Best-effort: record any ids scheduled before the failure, so a
     // later cancel or reconcile can remove them instead of leaving
-    // orphaned alarms ringing with no record.
+    // orphaned alarms ringing with no record. `recordEventIds` never
+    // rejects — it returns a boolean — so there is no dead `.catch`
+    // here (R5-A3). When the record fails (R5-A3/W3), the ids are
+    // unrecorded and the reported count is 0, not `ids.length`.
     if (ids.length > 0) {
-      await recordEventIds(event.id, ids).catch(() => undefined);
+      const recorded = await recordEventIds(event.id, ids);
+      return summarisePartialFailure({
+        granted,
+        scheduled: reportedPartialCount(ids.length, recorded),
+        skippedPast,
+        mapWriteFailed: recorded ? undefined : true,
+        channelFailed: channelFailed ? true : undefined,
+      });
     }
-    return summarisePartialFailure({ granted, scheduled: ids.length, skippedPast: plan.skippedPast });
+    return summarisePartialFailure({
+      granted,
+      scheduled: 0,
+      skippedPast,
+      channelFailed: channelFailed ? true : undefined,
+    });
   }
+}
+
+/** Schedules one event's alarms (see `scheduleWithOptionalCancel`).
+ * The outcome is persisted as the last outcome (R5-E2/S10) and a
+ * failure is logged (S39) — recording never throws, so it cannot
+ * break the outcome the caller sees. */
+export async function scheduleEventAlarms(event: ScheduleEvent): Promise<ScheduleOutcome> {
+  const outcome = await scheduleWithOptionalCancel(event, false);
+  await recordSchedulingOutcome(outcome);
+  return outcome;
+}
+
+/**
+ * Cancels an event's old alarms and schedules fresh ones, atomically:
+ * cancel + schedule run inside one shared-queue entry, so no second
+ * reschedule can interleave between them and orphan ids (R5-A6/W22).
+ * App.tsx's `reschedule` calls this instead of cancel-then-schedule.
+ */
+export async function rescheduleEventAlarms(event: ScheduleEvent): Promise<ScheduleOutcome> {
+  const outcome = await scheduleWithOptionalCancel(event, true);
+  await recordSchedulingOutcome(outcome);
+  return outcome;
 }
 
 /** Cancels every scheduled notification for an event. Safe no-op if none. */
@@ -388,16 +778,19 @@ export async function cancelEventAlarms(event: ScheduleEvent): Promise<void> {
     const native = await getNativeModules();
     if (native.Platform.OS === 'web') return;
     await runExclusive(async () => {
-      const map = await readIdMap();
-      const ids = map[event.id] ?? [];
-      for (const id of ids) {
-        try {
-          await native.Notifications.cancelScheduledNotificationAsync(id);
-        } catch {
-          // One stale id must not block the rest.
-        }
+      const read = await readIdMap();
+      if (read.status === 'unreadable') {
+        // R5-A5: heal via the OS read-back before acting on the
+        // unreadable map — but never while permission is denied: the
+        // read-back cannot be trusted then, so leave the OS alone and
+        // let the next granted reconcile heal it instead.
+        if (!(await hasPermission(native))) return;
+        await cancelNotificationIds(native, await getOsScheduledNotificationIds());
+        await writeIdMap({});
+        return;
       }
-      delete map[event.id];
+      const map = read.map;
+      await cancelRecordedIdsLocked(native, map, event.id);
       await writeIdMap(map);
     });
   } catch {
@@ -409,56 +802,106 @@ export async function cancelEventAlarms(event: ScheduleEvent): Promise<void> {
  * Reconciles the OS schedule with the stored events, in one pass:
  * cancels every id in the stored id-map, schedules fresh from the
  * expanded `computeAlarmTimes` for all events, then writes the fresh
- * id-map — the whole pass inside the shared write queue, so no
- * concurrent schedule/cancel can interleave a stale map. Idempotent:
- * a restart never duplicates, and an OS-cleared schedule is rebuilt.
+ * id-map — the cancel + schedule + write steps run inside the shared
+ * write queue, so no concurrent schedule/cancel can interleave a stale
+ * map (the plan, permission check, and channel setup run before the
+ * queue entry; the OS read-back for orphan-healing runs inside it, and
+ * ids scheduled inside this entry are created after that read, so they
+ * are never in the orphan set). Idempotent: a restart never
+ * duplicates, and an OS-cleared schedule is rebuilt.
  */
-export async function reconcileAlarms(events: ScheduleEvent[]): Promise<ScheduleOutcome> {
-  const plan = planReconciliation(events);
+export async function reconcileAlarmsInner(events: ScheduleEvent[]): Promise<ScheduleOutcome> {
   let granted = false;
+  let channelFailed = false;
+  // R5-A9: the plan's counts, hoisted so the outer catch can report
+  // them when the plan was computed — 0 when the plan never ran or
+  // threw (S28: a throwing plan is a failed outcome, never a stale one).
+  let skippedPast = 0;
+  let pastEvents = 0;
   try {
     const native = await getNativeModules();
     if (native.Platform.OS === 'web') {
-      return summariseScheduling({ granted: false, scheduled: 0, skippedPast: plan.skippedPast, pastEvents: plan.pastEvents });
+      return summariseScheduling({ granted: false, scheduled: 0, skippedPast: 0 });
     }
-    granted = await hasPermission(native);
+    // R5-A8 (S68): a throwing permission check is transient, never denied.
+    const permission = await checkPermission(native);
+    if (permission === 'transient') {
+      return summariseScheduling({
+        granted: false,
+        scheduled: 0,
+        skippedPast: 0,
+        permissionStatus: 'transient',
+      });
+    }
+    granted = permission === 'granted';
     if (!granted) {
-      return summariseScheduling({ granted: false, scheduled: 0, skippedPast: plan.skippedPast, pastEvents: plan.pastEvents });
+      return summariseScheduling({ granted: false, scheduled: 0, skippedPast: 0 });
     }
-    await ensureAlarmChannel(native);
+    // R5-A9: the plan is computed once, after the permission check,
+    // inside the try (S4/S28) — see scheduleWithOptionalCancel.
+    const plan = planReconciliation(events);
+    skippedPast = plan.skippedPast;
+    pastEvents = plan.pastEvents;
+    channelFailed = !(await ensureAlarmChannel(native));
     let scheduled = 0;
     let partialFailed = false;
+    // R5-A7: set when the dirty-check finds nothing to do — the pass
+    // returns the existing outcome without the cancel/schedule loops.
+    let skippedClean = false;
+    // R5-A3: set when the catch-path write-back below returns false —
+    // then nothing is recorded and the reported count is downgraded.
+    let catchMapWriteFailed = false;
+    // R5-A2: a failed OS read-back aborts the pass before any cancel —
+    // nothing is cancelled on unknown state — and the outcome says so.
+    let readBackFailed = false;
+    let osPendingCount: number | undefined;
     // In-flight event tracking for the catch below: `event` and `ids`
     // are const inside the loop body and out of scope in the catch, so
     // these hoisted variables carry the partial ids at throw time.
     let inFlightEventId: string | null = null;
     let inFlightIds: string[] = [];
     await runExclusive(async () => {
-      const staleMap = await readIdMap();
-      for (const ids of Object.values(staleMap)) {
-        for (const id of ids) {
-          try {
-            await native.Notifications.cancelScheduledNotificationAsync(id);
-          } catch {
-            // One stale id must not block the rest.
-          }
-        }
+      const read = await readIdMap();
+      // R5-A5: an unreadable map is `{}` here — every OS id is then an
+      // orphan the heal below cancels, and the fresh schedule rebuilds
+      // all events, so no live alarm is stranded. (Permission was
+      // already checked above: denied returns before the queue, so
+      // healing never runs while denied — the denied outcome notes it.)
+      const staleMap = read.status === 'ok' ? read.map : {};
+      // Read the OS list FIRST, before cancelling anything: the
+      // orphan-heal and the stale cancel both depend on knowing what
+      // the OS actually holds.
+      let osIds: string[];
+      try {
+        osIds = await getOsScheduledNotificationIds();
+      } catch {
+        readBackFailed = true;
+        return;
       }
+      osPendingCount = osIds.length;
+      // R5-A7: dirty-check — when the OS list, the map, and the plan
+      // already agree, release the queue without the cancel/schedule
+      // loops. The read-back above is the pass's only bridge call.
+      if (!reconcileIsDirty(osIds, staleMap, events)) {
+        skippedClean = true;
+        return;
+      }
+      await cancelNotificationIds(native, Object.values(staleMap).flat());
       // Heal orphans: cancel any OS id with no map record, best-effort
-      // per id. Read after the stale cancel (so already-cancelled ids
-      // are not mistaken for orphans) and before scheduling fresh (so
-      // fresh ids are never in the read set).
-      const osIds = await getOsScheduledNotificationIds();
-      for (const id of findOrphanIds(osIds, staleMap)) {
-        try {
-          await native.Notifications.cancelScheduledNotificationAsync(id);
-        } catch {
-          // One stale id must not block the rest.
-        }
-      }
+      // per id. The read ran before scheduling fresh, so fresh ids are
+      // never in the read set; an id in the map is known, never an
+      // orphan, whether or not its stale cancel above already ran.
+      await cancelNotificationIds(native, findOrphanIds(osIds, staleMap));
       const freshMap: EventNotificationIds = {};
       try {
         for (const event of events) {
+          // R5-A10 (S7): a second row with an already-seen id is a
+          // duplicate — skip it outright (never schedule it, never
+          // overwrite the first copy's entry), or the event would ring
+          // twice and the map would collapse to the second copy's ids.
+          if (Object.prototype.hasOwnProperty.call(freshMap, event.id)) {
+            continue;
+          }
           const ids: string[] = [];
           inFlightEventId = event.id;
           inFlightIds = ids;
@@ -487,31 +930,154 @@ export async function reconcileAlarms(events: ScheduleEvent[]): Promise<Schedule
         // Only ids the loop never counted: a throw at the final write
         // (after the loop) already has this event's ids in `scheduled`.
         scheduled += unrecordedPartialCount(freshMap, inFlightEventId, inFlightIds);
-        await writeIdMap(mergedMap);
+        // R5-A3 (S6): check the write-back boolean — when it is false
+        // nothing was recorded, so the reported count is downgraded to
+        // 0 instead of claiming the partial ids as scheduled.
+        const catchMapOk = await writeIdMap(mergedMap);
+        if (!catchMapOk) {
+          scheduled = 0;
+          catchMapWriteFailed = true;
+        }
         partialFailed = true;
       }
     });
-    if (partialFailed) {
-      return summarisePartialFailure({ granted, scheduled, skippedPast: plan.skippedPast });
+    if (readBackFailed) {
+      return summariseScheduling({
+        granted,
+        scheduled: 0,
+        skippedPast: plan.skippedPast,
+        pastEvents: plan.pastEvents,
+        readBackFailed: true,
+        channelFailed: channelFailed ? true : undefined,
+      });
     }
-    return summariseScheduling({ granted, scheduled, skippedPast: plan.skippedPast, pastEvents: plan.pastEvents });
+    if (skippedClean) {
+      // R5-A7: nothing changed — the plan's counts ARE the live counts.
+      return summariseScheduling({
+        granted,
+        scheduled: plan.scheduled,
+        skippedPast: plan.skippedPast,
+        pastEvents: plan.pastEvents,
+        osPendingCount,
+        channelFailed: channelFailed ? true : undefined,
+      });
+    }
+    if (partialFailed) {
+      return summarisePartialFailure({
+        granted,
+        scheduled,
+        skippedPast: plan.skippedPast,
+        mapWriteFailed: catchMapWriteFailed ? true : undefined,
+        channelFailed: channelFailed ? true : undefined,
+      });
+    }
+    return summariseScheduling({
+      granted,
+      scheduled,
+      skippedPast: plan.skippedPast,
+      pastEvents: plan.pastEvents,
+      osPendingCount,
+      channelFailed: channelFailed ? true : undefined,
+    });
   } catch (error) {
-    return summariseScheduling({ granted, scheduled: 0, skippedPast: plan.skippedPast, pastEvents: plan.pastEvents, error });
+    // R5-A9 (S28): a throwing plan (or any other throw) is a failed
+    // outcome with the counts known so far — the foreground listener
+    // sets lastOutcome from outcome.status, so the shown status
+    // becomes 'failed' instead of staying stale.
+    return summariseScheduling({ granted, scheduled: 0, skippedPast, pastEvents, error });
   }
 }
 
-/** Schedules a single snoozed re-ring `minutes` from now. */
+/**
+ * Reconciles the OS schedule with the stored events (see
+ * `reconcileAlarmsInner`). The outcome is persisted as the last
+ * outcome (R5-E2/S10) and a failure is logged (S39) — recording never
+ * throws, so it cannot break the outcome the caller sees.
+ */
+export async function reconcileAlarms(events: ScheduleEvent[]): Promise<ScheduleOutcome> {
+  const outcome = await reconcileAlarmsInner(events);
+  await recordSchedulingOutcome(outcome);
+  return outcome;
+}
+
+/** Stored snooze ids, one per event (R5-E4/S41): the id of the latest
+ * snoozed notification, so it can be cancelled later (the W60 wiring
+ * reads this). Kept apart from the alarm id-map — a snooze id in that
+ * map would corrupt reconcile's dirty-check counts. */
+export const SNOOZE_IDS_KEY = '@schedule-alarm/snooze-ids/v1';
+
+/** Reads the stored snooze map, sanitised to string values only.
+ * Never throws — a corrupt or unreadable store reads as empty. */
+async function readSnoozeMap(): Promise<Record<string, string>> {
+  let raw: string | null;
+  try {
+    raw = await AsyncStorage.getItem(SNOOZE_IDS_KEY);
+  } catch {
+    return {};
+  }
+  if (!raw) return {};
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return {};
+    const clean: Record<string, string> = {};
+    for (const [key, value] of Object.entries(parsed)) {
+      if (typeof value === 'string' && value !== '') clean[key] = value;
+    }
+    return clean;
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Records the notification id of an event's latest snooze (latest
+ * wins — only the newest snoozed ring is live). Returns whether the
+ * record was stored. Never throws.
+ */
+export async function recordSnoozeId(eventId: string, notificationId: string): Promise<boolean> {
+  return runExclusive(async () => {
+    const map = await readSnoozeMap();
+    map[eventId] = notificationId;
+    try {
+      await AsyncStorage.setItem(SNOOZE_IDS_KEY, JSON.stringify(map));
+      return true;
+    } catch {
+      return false;
+    }
+  });
+}
+
+/** The stored snooze id for an event, or null when it has none.
+ * Never throws. */
+export async function getSnoozeId(eventId: string): Promise<string | null> {
+  const map = await readSnoozeMap();
+  return map[eventId] ?? null;
+}
+
+/**
+ * Schedules a single snoozed re-ring `minutes` from now (R5-E4/S41).
+ * Returns the OS notification id so it can be cancelled, or null when
+ * the minutes are invalid, the platform is web, permission is denied,
+ * or scheduling failed. The id is also stored per event (latest wins).
+ * Minutes are validated FIRST, before any native call: a negative, 0,
+ * NaN, non-finite, or over-long snooze never reaches the OS trigger.
+ * It has 0 callers today — this makes it safe, it does not wire it up;
+ * wiring it up is the W60 decision.
+ */
 export async function scheduleSnooze(
   event: ScheduleEvent,
   alarm: AlarmSetting,
   minutes: number,
-): Promise<void> {
+): Promise<string | null> {
+  if (!Number.isFinite(minutes) || minutes <= 0 || minutes > MAX_SNOOZE_MINUTES) {
+    return null;
+  }
   try {
     const native = await getNativeModules();
-    if (native.Platform.OS === 'web') return;
-    if (!(await hasPermission(native))) return;
+    if (native.Platform.OS === 'web') return null;
+    if (!(await hasPermission(native))) return null;
     await ensureAlarmChannel(native);
-    await native.Notifications.scheduleNotificationAsync({
+    const id = await native.Notifications.scheduleNotificationAsync({
       content: {
         title: event.title,
         body: `Alarm — ${formatTime12h(event.startTime)} · snoozed ${minutes} min`,
@@ -519,10 +1085,15 @@ export async function scheduleSnooze(
       },
       trigger: {
         type: native.Notifications.SchedulableTriggerInputTypes.DATE,
-        date: new Date(Date.now() + minutes * 60_000),
+        date: new Date(Date.now() + minutes * MS_PER_MINUTE),
       },
     });
+    // Best-effort: a failed record must not turn a scheduled snooze
+    // into a null — the returned id is still the live one.
+    await recordSnoozeId(event.id, id);
+    return id;
   } catch {
     // Never throw to the UI.
+    return null;
   }
 }

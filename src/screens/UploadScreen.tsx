@@ -1,30 +1,40 @@
-import { useState } from 'react';
-import { Alert, Pressable, ScrollView, Text, TextInput, View } from 'react-native';
+import { useEffect, useRef, useState, type ComponentRef } from 'react';
+import { Alert, BackHandler, KeyboardAvoidingView, Platform, Pressable, SafeAreaView, ScrollView, Text, TextInput, View } from 'react-native';
 import * as ImagePicker from 'expo-image-picker';
 import * as DocumentPicker from 'expo-document-picker';
+import * as Linking from 'expo-linking';
 import type { ParsedEvent, ScheduleEvent } from '../lib/types';
+import type { ScheduleOutcome } from '../lib/notifications';
+import { fileNameFromUri } from '../lib/attachment';
 import { newAlarm, newEventId } from '../lib/types';
-import { validateEventInput } from '../lib/validateEvent';
+import { fieldErrors, type EventField } from '../lib/validateEvent';
 import { toLocalIsoDate } from '../lib/dates';
-import { parseScheduleText } from '../lib/parseSchedule';
+import { formatDateLong, parseSchedule } from '../lib/parseSchedule';
 import PrimaryButton from '../components/PrimaryButton';
+import SchedulingStatusBanner from '../components/SchedulingStatusBanner';
 import { colors, radius, shadow, spacing } from '../theme';
 
 type Props = {
   onBack: () => void;
   onSave: (event: ScheduleEvent) => Promise<boolean>;
+  /** Latest scheduling outcome — the status is visible from Upload too (C5/S25). */
+  scheduleOutcome?: ScheduleOutcome | null;
 };
 
 type Draft = {
+  /** Stable id — draft rows are keyed by this, never by index (S20). */
+  id: string;
   title: string;
   date: string;
   startTime: string;
   endTime: string;
+  /** True when the end time wraps past midnight to the next day. */
+  endTimeNextDay?: boolean;
   location: string;
   repeatWeekdays: number[];
 };
 
-const todayIso = () => new Date().toISOString().slice(0, 10);
+const todayIso = () => toLocalIsoDate(new Date());
 
 const STEPS = [
   'Upload a photo, screenshot, PDF or text',
@@ -32,26 +42,76 @@ const STEPS = [
   'Your alarm is set automatically',
 ];
 
-export default function UploadScreen({ onBack, onSave }: Props) {
+export default function UploadScreen({ onBack, onSave, scheduleOutcome }: Props) {
   const [text, setText] = useState('');
   const [showTextInput, setShowTextInput] = useState(false);
   const [drafts, setDrafts] = useState<Draft[]>([]);
   const [attached, setAttached] = useState<string | null>(null);
+  /** S38: the attached file's display name — the picker reports it
+   * (DocumentPicker `name`, ImagePicker `fileName`); the URI-derived
+   * name is only the fallback. The raw URI is never rendered. */
+  const [attachedName, setAttachedName] = useState<string | null>(null);
   const [parseFailed, setParseFailed] = useState(false);
+  const [droppedLines, setDroppedLines] = useState<string[]>([]);
   const [savingIndex, setSavingIndex] = useState<number | null>(null);
+  /** D13/W46: per-draft inline errors, keyed by stable draft id. */
+  const [draftErrors, setDraftErrors] = useState<Record<string, Partial<Record<EventField, string>>>>({});
+  /** D13/W47: focus targets for return-key chaining within a draft. */
+  const inputRefs = useRef<Record<string, ComponentRef<typeof TextInput> | null>>({});
+  /** S64: ref-based in-flight guard — state alone lets a same-frame
+   * double-tap through before the re-render lands. */
+  const savingRef = useRef(false);
+
+  /** D6/W36: Android Back prompts before a draft is lost. A clean
+   * screen returns false so App's handler navigates home. */
+  useEffect(() => {
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (drafts.length > 0 || text.trim() !== '' || attached !== null) {
+        Alert.alert('Discard changes?', 'Your unsaved schedule draft will be lost.', [
+          { text: 'Keep editing', style: 'cancel' },
+          { text: 'Discard', style: 'destructive', onPress: onBack },
+        ]);
+        return true;
+      }
+      return false;
+    });
+    return () => sub.remove();
+  }, [drafts, text, attached, onBack]);
 
   const pickImage = async (fromCamera: boolean) => {
     try {
-      const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
-      if (perm.status !== 'granted') {
-        Alert.alert('Permission needed', 'Allow photo access so you can pick your schedule.');
-        return;
+      // W25: the camera needs the camera permission, not the
+      // media-library one — on a device that enforces them separately
+      // the camera path failed or offered no proper grant/deny choice.
+      // The gallery path keeps the media-library request.
+      if (fromCamera) {
+        const perm = await ImagePicker.requestCameraPermissionsAsync();
+        if (perm.status !== 'granted') {
+          Alert.alert('Permission needed', 'Allow camera access so you can take a photo of your schedule.', [
+            { text: 'Open Settings', onPress: () => void Linking.openSettings() },
+            { text: 'Cancel', style: 'cancel' },
+          ]);
+          return;
+        }
+      } else {
+        const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
+        if (perm.status !== 'granted') {
+          // W49: a denied permission cannot be re-asked in-app, so the
+          // denial Alert itself offers the way back to Settings.
+          Alert.alert('Permission needed', 'Allow photo access so you can pick your schedule.', [
+            { text: 'Open Settings', onPress: () => void Linking.openSettings() },
+            { text: 'Cancel', style: 'cancel' },
+          ]);
+          return;
+        }
       }
       const result = fromCamera
         ? await ImagePicker.launchCameraAsync({ quality: 1 })
         : await ImagePicker.launchImageLibraryAsync({ quality: 1 });
       if (!result.canceled && result.assets?.[0]?.uri) {
-        setAttached(result.assets[0].uri);
+        const asset = result.assets[0];
+        setAttached(asset.uri);
+        setAttachedName(asset.fileName ?? fileNameFromUri(asset.uri));
         Alert.alert(
           'Photo attached',
           'Photo text reading (OCR) is not wired up in this build yet — paste or type the schedule text below and the app will read the date and time.',
@@ -66,9 +126,14 @@ export default function UploadScreen({ onBack, onSave }: Props) {
 
   const pickPdf = async () => {
     try {
-      const result = await DocumentPicker.getDocumentAsync({ type: 'application/pdf', copyToCacheDirectory: true });
+      // S38: no cache copy is created — nothing in this build reads the
+      // PDF (OCR is not wired up), so a `copyToCacheDirectory` copy
+      // would sit in the cache forever with no cleanup.
+      const result = await DocumentPicker.getDocumentAsync({ type: 'application/pdf', copyToCacheDirectory: false });
       if (!result.canceled && result.assets?.[0]?.uri) {
-        setAttached(result.assets[0].uri);
+        const asset = result.assets[0];
+        setAttached(asset.uri);
+        setAttachedName(asset.name ?? fileNameFromUri(asset.uri));
         Alert.alert(
           'PDF attached',
           'PDF text reading is not wired up in this build yet — paste or type the schedule text below and the app will read the date and time.',
@@ -86,20 +151,23 @@ export default function UploadScreen({ onBack, onSave }: Props) {
       Alert.alert('Nothing to read', 'Paste or type your schedule first.');
       return;
     }
-    const found = parseScheduleText(text);
-    const list: ParsedEvent[] = Array.isArray(found) ? found : [found];
+    const result = parseSchedule(text);
+    const list: ParsedEvent[] = result.events;
+    setDroppedLines(result.dropped);
     if (list.length === 0) {
       setParseFailed(true);
-      setDrafts([{ title: '', date: todayIso(), startTime: '08:00', endTime: '09:00', location: '', repeatWeekdays: [] }]);
+      setDrafts([{ id: newEventId(), title: '', date: todayIso(), startTime: '08:00', endTime: '09:00', location: '', repeatWeekdays: [] }]);
       return;
     }
     setParseFailed(false);
     setDrafts(
       list.map((p) => ({
+        id: newEventId(),
         title: p.title ?? '',
         date: p.date ?? todayIso(),
         startTime: p.startTime ?? '08:00',
         endTime: p.endTime ?? '09:00',
+        endTimeNextDay: p.endTimeNextDay || undefined,
         location: p.location ?? '',
         repeatWeekdays: p.repeatWeekdays ?? [],
       })),
@@ -107,17 +175,21 @@ export default function UploadScreen({ onBack, onSave }: Props) {
   };
 
   const saveDraft = async (draft: Draft, index: number) => {
-    const errors = validateEventInput({
+    // D13/W46: every error renders inline next to its field; the Alert
+    // survives only for an error no field owns (none exists today).
+    const errors = fieldErrors({
       title: draft.title,
       date: draft.date,
       startTime: draft.startTime,
       endTime: draft.endTime,
+      endTimeNextDay: draft.endTimeNextDay,
     });
-    if (errors.length > 0) {
-      Alert.alert('Check the event', errors[0]);
+    if (Object.keys(errors).length > 0) {
+      setDraftErrors((prev) => ({ ...prev, [draft.id]: errors }));
       return;
     }
-    if (savingIndex !== null) return;
+    if (savingRef.current) return;
+    savingRef.current = true;
     setSavingIndex(index);
     try {
       const event: ScheduleEvent = {
@@ -126,10 +198,10 @@ export default function UploadScreen({ onBack, onSave }: Props) {
         date: draft.date,
         startTime: draft.startTime,
         endTime: draft.endTime,
+        ...(draft.endTimeNextDay ? { endTimeNextDay: true as const } : {}),
         location: draft.location.trim(),
         repeatWeekdays: draft.repeatWeekdays,
         alarms: [newAlarm(120), newAlarm(30)],
-        sourceText: text.trim() || undefined,
         createdAt: new Date().toISOString(),
       };
       // Keep the draft when the save fails (R3-W16) — the user can
@@ -138,25 +210,44 @@ export default function UploadScreen({ onBack, onSave }: Props) {
         setDrafts((prev) => prev.filter((_, i) => i !== index));
       }
     } finally {
+      savingRef.current = false;
       setSavingIndex(null);
     }
   };
 
-  const updateDraft = (index: number, patch: Partial<Draft>) =>
+  const updateDraft = (index: number, patch: Partial<Draft>) => {
     setDrafts((prev) => prev.map((d, i) => (i === index ? { ...d, ...patch } : d)));
+    const draft = drafts[index];
+    if (!draft) return;
+    const changed = (Object.keys(patch) as (keyof Draft)[]).filter((k) =>
+      ['title', 'date', 'startTime', 'endTime'].includes(k),
+    ) as EventField[];
+    if (changed.length === 0) return;
+    setDraftErrors((prev) => {
+      const current = prev[draft.id];
+      if (!current) return prev;
+      const next = { ...current };
+      for (const field of changed) delete next[field];
+      return { ...prev, [draft.id]: next };
+    });
+  };
 
   const options: { label: string; sub: string; onPress: () => void }[] = [
-    { label: 'Photo', sub: 'Camera or gallery', onPress: () => pickImage(true) },
+    { label: 'Camera', sub: 'Take a photo', onPress: () => pickImage(true) },
     { label: 'Screenshot', sub: 'From your gallery', onPress: () => pickImage(false) },
     { label: 'PDF', sub: 'Class schedule PDF', onPress: pickPdf },
     { label: 'Text', sub: 'Paste or type it', onPress: () => setShowTextInput(true) },
   ];
 
   return (
-    <View style={{ flex: 1, backgroundColor: colors.bg }}>
-      <ScrollView contentContainerStyle={{ padding: spacing.lg, paddingBottom: 32 }}>
+    <SafeAreaView style={{ flex: 1, backgroundColor: colors.bg }}>
+      <KeyboardAvoidingView
+        style={{ flex: 1 }}
+        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+      >
+      <ScrollView contentContainerStyle={{ padding: spacing.lg, paddingBottom: 32 }} keyboardShouldPersistTaps="handled">
         <View style={{ flexDirection: 'row', alignItems: 'center' }}>
-          <Pressable onPress={onBack} hitSlop={12} style={{ paddingRight: 12 }}>
+          <Pressable onPress={onBack} hitSlop={12} style={{ paddingRight: 12 }} accessibilityLabel="Back" accessibilityRole="button">
             <Text style={{ fontSize: 20, fontWeight: '700', color: colors.ink }}>{'< '}</Text>
           </Pressable>
           <Text style={{ fontSize: 20, fontWeight: '700', color: colors.ink }}>Add schedule</Text>
@@ -165,10 +256,14 @@ export default function UploadScreen({ onBack, onSave }: Props) {
           Upload your schedule and the app reads the date and time for you.
         </Text>
 
+        <View style={{ marginTop: 12 }}>
+          <SchedulingStatusBanner outcome={scheduleOutcome ?? null} />
+        </View>
+
         {/* drop zone */}
         <Pressable
           onPress={() => pickImage(false)}
-          style={{
+          style={({ pressed }) => ({
             backgroundColor: colors.card,
             borderRadius: radius.lg,
             borderWidth: 2,
@@ -178,15 +273,16 @@ export default function UploadScreen({ onBack, onSave }: Props) {
             alignItems: 'center',
             justifyContent: 'center',
             marginTop: 20,
-          }}
+            opacity: pressed ? 0.85 : 1,
+          })}
         >
           <Text style={{ fontSize: 30, fontWeight: '700', color: colors.navy }}>+</Text>
           <Text style={{ fontSize: 16, fontWeight: '600', color: colors.ink, marginTop: 8 }}>Tap to upload</Text>
-          <Text style={{ fontSize: 13, color: colors.muted, marginTop: 4 }}>Photo, screenshot, PDF or text</Text>
+          <Text style={{ fontSize: 13, color: colors.muted, marginTop: 4 }}>Photo or screenshot from your gallery</Text>
         </Pressable>
         {attached && (
-          <Text style={{ fontSize: 12, color: colors.muted, marginTop: 8 }} numberOfLines={1}>
-            Attached: {attached}
+          <Text style={{ fontSize: 13, color: colors.muted, marginTop: 8 }} numberOfLines={1}>
+            Attached: {attachedName ?? fileNameFromUri(attached)}
           </Text>
         )}
 
@@ -196,7 +292,7 @@ export default function UploadScreen({ onBack, onSave }: Props) {
             <Pressable
               key={o.label}
               onPress={o.onPress}
-              style={{
+              style={({ pressed }) => ({
                 width: '48%',
                 backgroundColor: colors.card,
                 borderRadius: radius.lg,
@@ -205,11 +301,12 @@ export default function UploadScreen({ onBack, onSave }: Props) {
                 padding: 16,
                 marginBottom: 12,
                 minHeight: 72,
+                opacity: pressed ? 0.85 : 1,
                 ...shadow,
-              }}
+              })}
             >
               <Text style={{ fontSize: 14, fontWeight: '600', color: colors.ink }}>{o.label}</Text>
-              <Text style={{ fontSize: 11, color: colors.muted, marginTop: 4 }}>{o.sub}</Text>
+              <Text style={{ fontSize: 13, color: colors.muted, marginTop: 4 }}>{o.sub}</Text>
             </Pressable>
           ))}
         </View>
@@ -219,8 +316,9 @@ export default function UploadScreen({ onBack, onSave }: Props) {
           <View style={{ marginTop: 4 }}>
             <TextInput
               value={text}
+              accessibilityLabel="Schedule text"
               onChangeText={setText}
-              placeholder="Paste your schedule here, e.g. IAS 301 Lab, Fri Dec 11, 8:00–10:00 AM, Room 204"
+              placeholder={`Paste your schedule here, e.g. IAS 301 Lab, ${formatDateLong(toLocalIsoDate(new Date()))}, 8:00–10:00 AM, Room 204`}
               placeholderTextColor={colors.muted}
               multiline
               numberOfLines={5}
@@ -242,6 +340,29 @@ export default function UploadScreen({ onBack, onSave }: Props) {
           </View>
         )}
 
+        {/* lines the parser could not read — shown, never silently dropped */}
+        {droppedLines.length > 0 && (
+          <View
+            style={{
+              backgroundColor: colors.card,
+              borderRadius: radius.lg,
+              borderWidth: 1,
+              borderColor: colors.border,
+              padding: 16,
+              marginTop: 12,
+            }}
+          >
+            <Text style={{ fontSize: 14, fontWeight: '600', color: colors.ink }}>
+              {droppedLines.length} {droppedLines.length === 1 ? 'line' : 'lines'} could not be read:
+            </Text>
+            {droppedLines.map((line, i) => (
+              <Text key={`${i}-${line}`} numberOfLines={2} style={{ fontSize: 13, color: colors.muted, marginTop: 6 }}>
+                • {line}
+              </Text>
+            ))}
+          </View>
+        )}
+
         {/* "We found:" preview — editable before saving */}
         {drafts.length > 0 && (
           <View style={{ marginTop: 20 }}>
@@ -250,7 +371,7 @@ export default function UploadScreen({ onBack, onSave }: Props) {
             </Text>
             {drafts.map((d, i) => (
               <View
-                key={i}
+                key={d.id}
                 style={{
                   backgroundColor: colors.card,
                   borderRadius: radius.lg,
@@ -261,47 +382,75 @@ export default function UploadScreen({ onBack, onSave }: Props) {
                   ...shadow,
                 }}
               >
-                <Text style={{ fontSize: 12, fontWeight: '600', color: colors.muted }}>TITLE</Text>
+                <Text style={{ fontSize: 13, fontWeight: '600', color: colors.muted }}>TITLE</Text>
                 <TextInput
+                  ref={(el) => {
+                    inputRefs.current[`${d.id}:title`] = el;
+                  }}
                   value={d.title}
+                  accessibilityLabel="Event title"
                   onChangeText={(v) => updateDraft(i, { title: v })}
                   placeholder="Event title"
                   placeholderTextColor={colors.muted}
-                  style={field}
+                  returnKeyType="next"
+                  onSubmitEditing={() => inputRefs.current[`${d.id}:date`]?.focus()}
+                  style={[field, draftErrors[d.id]?.title ? errorField : null]}
                 />
+                {draftErrors[d.id]?.title ? <Text style={errorText}>{draftErrors[d.id]?.title}</Text> : null}
                 <View style={{ flexDirection: 'row', marginTop: 12 }}>
                   <View style={{ flex: 1, marginRight: 8 }}>
-                    <Text style={{ fontSize: 12, fontWeight: '600', color: colors.muted }}>DATE</Text>
+                    <Text style={{ fontSize: 13, fontWeight: '600', color: colors.muted }}>DATE</Text>
                     <TextInput
+                      ref={(el) => {
+                        inputRefs.current[`${d.id}:date`] = el;
+                      }}
                       value={d.date}
+                      accessibilityLabel="Event date"
                       onChangeText={(v) => updateDraft(i, { date: v })}
                       placeholder={toLocalIsoDate(new Date())}
                       placeholderTextColor={colors.muted}
                       keyboardType="numbers-and-punctuation"
-                      style={field}
+                      returnKeyType="next"
+                      onSubmitEditing={() => inputRefs.current[`${d.id}:start`]?.focus()}
+                      style={[field, draftErrors[d.id]?.date ? errorField : null]}
                     />
+                    {draftErrors[d.id]?.date ? <Text style={errorText}>{draftErrors[d.id]?.date}</Text> : null}
                   </View>
                   <View style={{ flex: 1, marginRight: 8 }}>
-                    <Text style={{ fontSize: 12, fontWeight: '600', color: colors.muted }}>START</Text>
+                    <Text style={{ fontSize: 13, fontWeight: '600', color: colors.muted }}>START</Text>
                     <TextInput
+                      ref={(el) => {
+                        inputRefs.current[`${d.id}:start`] = el;
+                      }}
                       value={d.startTime}
+                      accessibilityLabel="Start time"
                       onChangeText={(v) => updateDraft(i, { startTime: v })}
                       placeholder="08:00"
                       placeholderTextColor={colors.muted}
                       keyboardType="numbers-and-punctuation"
-                      style={field}
+                      returnKeyType="next"
+                      onSubmitEditing={() => inputRefs.current[`${d.id}:end`]?.focus()}
+                      style={[field, draftErrors[d.id]?.startTime ? errorField : null]}
                     />
+                    {draftErrors[d.id]?.startTime ? <Text style={errorText}>{draftErrors[d.id]?.startTime}</Text> : null}
                   </View>
                   <View style={{ flex: 1 }}>
-                    <Text style={{ fontSize: 12, fontWeight: '600', color: colors.muted }}>END</Text>
+                    <Text style={{ fontSize: 13, fontWeight: '600', color: colors.muted }}>END</Text>
                     <TextInput
+                      ref={(el) => {
+                        inputRefs.current[`${d.id}:end`] = el;
+                      }}
                       value={d.endTime}
+                      accessibilityLabel="End time"
                       onChangeText={(v) => updateDraft(i, { endTime: v })}
                       placeholder="10:00"
                       placeholderTextColor={colors.muted}
                       keyboardType="numbers-and-punctuation"
-                      style={field}
+                      returnKeyType="done"
+                      onSubmitEditing={() => void saveDraft(d, i)}
+                      style={[field, draftErrors[d.id]?.endTime ? errorField : null]}
                     />
+                    {draftErrors[d.id]?.endTime ? <Text style={errorText}>{draftErrors[d.id]?.endTime}</Text> : null}
                   </View>
                 </View>
                 <View style={{ marginTop: 12 }}>
@@ -311,6 +460,17 @@ export default function UploadScreen({ onBack, onSave }: Props) {
                     disabled={savingIndex !== null}
                   />
                 </View>
+                {/* S16: discarding removes only this draft. */}
+                <Pressable
+                  onPress={() => setDrafts((prev) => prev.filter((x) => x.id !== d.id))}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Discard draft ${d.title || 'untitled'}`}
+                  style={({ pressed }) => ({ marginTop: 12, alignItems: 'center', opacity: pressed ? 0.7 : 1 })}
+                >
+                  <Text style={{ fontSize: 13, fontWeight: '600', color: colors.danger }}>
+                    Discard this draft
+                  </Text>
+                </Pressable>
               </View>
             ))}
           </View>
@@ -338,11 +498,12 @@ export default function UploadScreen({ onBack, onSave }: Props) {
             <Text style={{ fontSize: 14, color: colors.ink, flex: 1 }}>{s}</Text>
           </View>
         ))}
-        <Text style={{ fontSize: 12, color: colors.muted, textAlign: 'center', marginTop: 16 }}>
+        <Text style={{ fontSize: 13, color: colors.muted, textAlign: 'center', marginTop: 16 }}>
           No account needed · Works offline
         </Text>
       </ScrollView>
-    </View>
+      </KeyboardAvoidingView>
+    </SafeAreaView>
   );
 }
 
@@ -357,3 +518,9 @@ const field = {
   color: colors.ink,
   marginTop: 4,
 } as const;
+
+/** Red border on a field whose inline error is showing (D13). */
+const errorField = { borderColor: colors.danger, borderWidth: 1 } as const;
+
+/** Inline field error text (D13). */
+const errorText = { fontSize: 13, color: colors.danger, marginTop: 4 } as const;

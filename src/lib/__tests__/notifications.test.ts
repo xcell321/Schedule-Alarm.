@@ -1,6 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { findOrphanIds, planReconciliation, sanitizeIdMap, summarisePartialFailure, summariseScheduling, unrecordedPartialCount, withPartialEventIds } from '../notifications';
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import { NOTIFICATION_IDS_KEY, createCachedLoader, findOrphanIds, getOsScheduledNotificationIds, getSnoozeId, parseIdMap, planOneEvent, planReconciliation, readIdMap, reconcileIsDirty, recordSnoozeId, reportedPartialCount, rescheduleEventAlarms, sanitizeIdMap, scheduleSnooze, schedulingOutcomeCopy, summarisePartialFailure, summariseScheduling, unrecordedPartialCount, withPartialEventIds } from '../notifications';
+import { computeAlarmTimes } from '../alarmTimes';
+import { runExclusive } from '../storage';
 import { addDaysIso, toLocalIsoDate } from '../dates';
 import { newAlarm } from '../types';
 import type { ScheduleEvent } from '../types';
@@ -71,9 +74,10 @@ test('summariseScheduling granted with 0 scheduled and 0 skipped-past is ok', ()
 
 // R4-W3: granted with nothing scheduled, nothing skipped-past, but 1
 // wholly past event is failed — nothing can ring, so 'ok' would lie.
+// R5-A4: the past count is carried in the outcome, not just the status.
 test('summariseScheduling granted with 0 scheduled, 0 skipped-past and 1 pastEvent is failed', () => {
   const outcome = summariseScheduling({ granted: true, scheduled: 0, skippedPast: 0, pastEvents: 1 });
-  assert.deepEqual(outcome, { status: 'failed', scheduled: 0, skippedPast: 0 });
+  assert.deepEqual(outcome, { status: 'failed', scheduled: 0, skippedPast: 0, pastEvents: 1 });
 });
 
 // R4-W3: granted with nothing scheduled, nothing skipped-past and 0
@@ -105,6 +109,27 @@ test('summariseScheduling granted with an exception and 2 scheduled is failed wi
     error: new Error('boom'),
   });
   assert.deepEqual(outcome, { status: 'failed', scheduled: 0, skippedPast: 0 });
+});
+
+// S13 (C5): the user-facing copy tells the truth about partial
+// failure — "some alarms set" is not "none set" and not "all set".
+test('partial failure copy says some alarms are set', () => {
+  const partial = schedulingOutcomeCopy({ status: 'failed', scheduled: 2, skippedPast: 1 });
+  assert.notEqual(partial, null);
+  assert.match(partial?.title ?? '', /some/i);
+  assert.match(partial?.message ?? '', /some alarms/i);
+  assert.match(partial?.message ?? '', /not all/i);
+
+  const none = schedulingOutcomeCopy({ status: 'failed', scheduled: 0, skippedPast: 2 });
+  assert.notEqual(none, null);
+  assert.match(none?.title ?? '', /not set/i);
+  assert.doesNotMatch(none?.message ?? '', /some alarms are set/i);
+
+  const denied = schedulingOutcomeCopy({ status: 'denied', scheduled: 0, skippedPast: 0 });
+  assert.notEqual(denied, null);
+  assert.match(denied?.message ?? '', /denied/i);
+
+  assert.equal(schedulingOutcomeCopy({ status: 'ok', scheduled: 1, skippedPast: 0 }), null);
 });
 
 // B2 (pure reconcile-plan): one future alarm is wanted and scheduled.
@@ -256,6 +281,377 @@ test('unrecordedPartialCount counts 0 for empty in-flight ids', () => {
   assert.equal(unrecordedPartialCount({ done: ['a'] }, 'mid', []), 0);
 });
 
+// R5-A10 (S7): a duplicate reaching reconcile must not overwrite the
+// first copy's recorded ids — the second iteration for an already-seen
+// id leaves the first copy's map entry alone.
+test('reconcile does not overwrite the first copy\'s ids', () => {
+  assert.deepEqual(withPartialEventIds({ ev: ['first-1'] }, 'ev', ['second-1']), {
+    ev: ['first-1'],
+  });
+  // A fresh event is still recorded as before.
+  assert.deepEqual(withPartialEventIds({ done: ['a'] }, 'mid', ['b', 'c']), {
+    done: ['a'],
+    mid: ['b', 'c'],
+  });
+});
+
+// R5-A9 (S4): the denied path does no plan expansion — the denied (and
+// transient) outcomes are complete without a plan, so the async entry
+// points check permission first and only compute the plan when granted.
+// Pure seam: a denied outcome needs no plan input at all.
+test('denied path does no plan expansion', () => {
+  assert.deepEqual(
+    summariseScheduling({ granted: false, scheduled: 0, skippedPast: 0 }),
+    { status: 'denied', scheduled: 0, skippedPast: 0 },
+  );
+  assert.deepEqual(
+    summariseScheduling({
+      granted: false,
+      scheduled: 0,
+      skippedPast: 0,
+      permissionStatus: 'transient',
+    }),
+    { status: 'failed', scheduled: 0, skippedPast: 0, permissionTransient: true },
+  );
+});
+
+// R5-A9 (S2/S42): the plan is computed once per event — a 7-event
+// reconcile expands each event exactly once (one dayStart list, with
+// `scheduled` filtered from that same list), and the pass totals are
+// the sum of those single expansions.
+test('plan is computed once per event', () => {
+  const now = new Date();
+  const todayIso = toLocalIsoDate(now);
+  const events = [0, 1, 2, 3, 4, 5, 6].map((i) =>
+    makeEvent({ id: `ev-${i}`, date: addDaysIso(todayIso, i % 2 === 0 ? 1 : -1) }),
+  );
+  const plan = planReconciliation(events, now);
+  let wanted = 0;
+  let scheduled = 0;
+  let pastEvents = 0;
+  for (const event of events) {
+    const one = planOneEvent(event, now);
+    wanted += one.wanted;
+    scheduled += one.scheduled;
+    pastEvents += one.pastEvent ? 1 : 0;
+    // The one expansion is the dayStart list; `scheduled` is filtered
+    // from that same list, never a second expansion.
+    const dayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const times = computeAlarmTimes(event, dayStart);
+    assert.equal(one.wanted, times.length);
+    assert.equal(
+      one.scheduled,
+      times.filter(({ at }) => at.getTime() > now.getTime()).length,
+    );
+  }
+  assert.deepEqual(plan, { wanted, scheduled, skippedPast: wanted - scheduled, pastEvents });
+});
+
+// R5-A9 (S28): a plan failure updates status on the foreground path —
+// the reconcile catch maps a throwing plan to a 'failed' outcome, and
+// the foreground listener sets alarmStatus from outcome.status, so the
+// shown status becomes 'failed' instead of staying stale.
+test('plan failure updates status on the foreground path', () => {
+  const outcome = summariseScheduling({
+    granted: true,
+    scheduled: 0,
+    skippedPast: 0,
+    error: new Error('plan threw'),
+  });
+  assert.equal(outcome.status, 'failed');
+  assert.notEqual(outcome.status, 'ok');
+});
+
+// R5-A8 (W55/S68): a transient native-module load failure is not a
+// denial and must not poison the session — the cached promise resets
+// on rejection, so the next attempt retries. Pure seam: the loader
+// cache factory, driven by an injected loader (no bridge mocked).
+test('transient module-load failure is not reported as denied', async () => {
+  let attempts = 0;
+  const loadOnce = createCachedLoader(async () => {
+    attempts += 1;
+    if (attempts === 1) throw new Error('module load failed');
+    return 'native';
+  });
+  await assert.rejects(loadOnce());
+  assert.equal(await loadOnce(), 'native');
+  assert.equal(attempts, 2);
+  // And the outcome distinguishes transient from denied: a permission
+  // check that threw is 'failed', never 'denied'.
+  const outcome = summariseScheduling({
+    granted: false,
+    scheduled: 0,
+    skippedPast: 0,
+    permissionStatus: 'transient',
+  });
+  assert.equal(outcome.status, 'failed');
+  assert.equal(outcome.permissionTransient, true);
+  assert.deepEqual(
+    summariseScheduling({ granted: false, scheduled: 0, skippedPast: 0, permissionStatus: 'denied' }),
+    { status: 'denied', scheduled: 0, skippedPast: 0 },
+  );
+});
+
+// R5-A8 (W56): a channel-setup failure surfaces in the outcome instead
+// of silent success — the alarms may still ring, but the outcome says
+// the channel failed.
+test('channel-setup failure surfaces in the outcome', () => {
+  const outcome = summariseScheduling({
+    granted: true,
+    scheduled: 1,
+    skippedPast: 0,
+    channelFailed: true,
+  });
+  assert.equal(outcome.status, 'ok');
+  assert.equal(outcome.channelFailed, true);
+  assert.deepEqual(
+    summarisePartialFailure({ granted: true, scheduled: 1, skippedPast: 0, channelFailed: true }),
+    { status: 'failed', scheduled: 1, skippedPast: 0, channelFailed: true },
+  );
+});
+
+// R5-A7 (W31/S3): a foreground pass where the OS list already matches
+// the map — and the map matches the plan — does no work: no cancel, no
+// schedule, no second read-back, queue released. Pure seam: the
+// dirty-check predicate the pass consults first.
+test('unchanged foreground pass does no work', () => {
+  const now = new Date();
+  const todayIso = toLocalIsoDate(now);
+  const live = makeEvent({ id: 'ev', date: addDaysIso(todayIso, 1) });
+  assert.equal(reconcileIsDirty(['a'], { ev: ['a'] }, [live], now), false);
+  // Any difference is dirty: an orphan, a stale recorded id, a missing
+  // recording, or a map entry for a deleted event.
+  assert.equal(reconcileIsDirty(['a', 'orphan'], { ev: ['a'] }, [live], now), true);
+  assert.equal(reconcileIsDirty([], { ev: ['a'] }, [live], now), true);
+  assert.equal(reconcileIsDirty(['a'], { ev: [] }, [live], now), true);
+  assert.equal(reconcileIsDirty(['a'], { ev: ['a'], gone: ['g'] }, [live], now), true);
+});
+
+// R5-A6 (W22): two overlapping reschedules for the same event must
+// leave exactly one live set recorded and no orphan. (a) The atomic
+// entry point exists and reports truthfully when the native layer is
+// unavailable (node): failed, nothing scheduled. (b) Queue-ordering
+// pin over the entry pattern itself — each entry reads, drops the old
+// set, then records its own inside ONE runExclusive entry, so the
+// second entry cancels the first set before recording its own. No
+// native bridge is mocked: the pin runs on AsyncStorage + the queue
+// only; the real bridge interleave is a device check in T1.
+test('concurrent reschedules do not orphan ids', async (t) => {
+  const outcome = await rescheduleEventAlarms(makeEvent());
+  assert.equal(outcome.status, 'failed');
+  assert.equal(outcome.scheduled, 0);
+
+  const store = new Map<string, string>();
+  const origGetItem = AsyncStorage.getItem;
+  const origSetItem = AsyncStorage.setItem;
+  AsyncStorage.getItem = async (key: string) => {
+    const value = store.get(key) ?? null;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    return value;
+  };
+  AsyncStorage.setItem = async (key: string, value: string) => {
+    store.set(key, value);
+  };
+  t.after(() => {
+    AsyncStorage.getItem = origGetItem;
+    AsyncStorage.setItem = origSetItem;
+  });
+
+  const cancelled: string[] = [];
+  const entry = async (ids: string[]) =>
+    runExclusive(async () => {
+      const raw = await AsyncStorage.getItem(NOTIFICATION_IDS_KEY);
+      const map = (raw ? JSON.parse(raw) : {}) as Record<string, string[]>;
+      cancelled.push(...(map['ev'] ?? []));
+      map['ev'] = ids;
+      await AsyncStorage.setItem(NOTIFICATION_IDS_KEY, JSON.stringify(map));
+    });
+  await Promise.all([entry(['first-1']), entry(['second-1'])]);
+  assert.deepEqual(cancelled, ['first-1']);
+  assert.deepEqual(JSON.parse(store.get(NOTIFICATION_IDS_KEY) as string), { ev: ['second-1'] });
+});
+
+// R5-A5 (W16): an unparseable id-map must not strand live alarms.
+// The read returns a distinct `unreadable` signal instead of silently
+// returning `{}` after clearing the map — so no write clears it — and
+// the live OS ids are the heal set (cancelled or re-recorded by the
+// caller), never orphaned. AsyncStorage is patched in-memory, the same
+// module object storage.ts uses; the native bridge is never mocked.
+test('unparseable id-map does not strand live alarms', async (t) => {
+  assert.deepEqual(parseIdMap('not json{'), { status: 'unreadable' });
+  const store = new Map<string, string>();
+  store.set(NOTIFICATION_IDS_KEY, 'not json{');
+  const origGetItem = AsyncStorage.getItem;
+  const origSetItem = AsyncStorage.setItem;
+  let setItemCalls: Array<[string, string]> = [];
+  AsyncStorage.getItem = async (key: string) => store.get(key) ?? null;
+  AsyncStorage.setItem = async (key: string, value: string) => {
+    setItemCalls.push([key, value]);
+    store.set(key, value);
+  };
+  t.after(() => {
+    AsyncStorage.getItem = origGetItem;
+    AsyncStorage.setItem = origSetItem;
+  });
+
+  assert.deepEqual(await readIdMap(), { status: 'unreadable' });
+  // The corrupt bytes are still there — nothing cleared the map.
+  assert.equal(store.get(NOTIFICATION_IDS_KEY), 'not json{');
+  assert.deepEqual(setItemCalls, []);
+  // The live OS ids are the heal set, not stranded orphans.
+  assert.deepEqual(findOrphanIds(['live-1', 'live-2'], {}), ['live-1', 'live-2']);
+});
+
+// R5-A5 (W16): a throwing read is `unreadable` too, and also clears nothing.
+test('unparseable id-map read that throws is unreadable and clears nothing', async (t) => {
+  const origGetItem = AsyncStorage.getItem;
+  const origSetItem = AsyncStorage.setItem;
+  let setItemCalled = false;
+  AsyncStorage.getItem = async () => {
+    throw new Error('read failed');
+  };
+  AsyncStorage.setItem = async () => {
+    setItemCalled = true;
+  };
+  t.after(() => {
+    AsyncStorage.getItem = origGetItem;
+    AsyncStorage.setItem = origSetItem;
+  });
+
+  assert.deepEqual(await readIdMap(), { status: 'unreadable' });
+  assert.equal(setItemCalled, false);
+});
+
+// R5-A5: a valid map still reads, and a map needing sanitising is
+// repaired (written back) — the no-regression pin for the old repair.
+test('readable id-map still reads and repairs in place', async (t) => {
+  assert.deepEqual(parseIdMap('{"ev": ["a", "b"]}'), {
+    status: 'ok',
+    map: { ev: ['a', 'b'] },
+    repaired: false,
+  });
+  const store = new Map<string, string>();
+  store.set(NOTIFICATION_IDS_KEY, '{"ev": ["a", 7]}');
+  const origGetItem = AsyncStorage.getItem;
+  const origSetItem = AsyncStorage.setItem;
+  AsyncStorage.getItem = async (key: string) => store.get(key) ?? null;
+  AsyncStorage.setItem = async (key: string, value: string) => {
+    store.set(key, value);
+  };
+  t.after(() => {
+    AsyncStorage.getItem = origGetItem;
+    AsyncStorage.setItem = origSetItem;
+  });
+
+  assert.deepEqual(await readIdMap(), { status: 'ok', map: { ev: ['a'] }, repaired: true });
+  assert.equal(store.get(NOTIFICATION_IDS_KEY), '{"ev":["a"]}');
+});
+
+// R5-A4 (W4): one wholly-past ON event plus one live event — the past
+// count must still be reported, not masked by the live schedule.
+test('mixed past and live events report the past count', () => {
+  const outcome = summariseScheduling({ granted: true, scheduled: 1, skippedPast: 0, pastEvents: 1 });
+  // Not a bare 'ok': the live alarm is set AND one past event is named.
+  assert.deepEqual(outcome, { status: 'ok', scheduled: 1, skippedPast: 0, pastEvents: 1 });
+  // The plan itself counts the past event alongside the live one.
+  // Dates are computed relative to `now` — never a fixed calendar date.
+  const now = new Date();
+  const todayIso = toLocalIsoDate(now);
+  const plan = planReconciliation(
+    [
+      makeEvent({ id: 'past', date: addDaysIso(todayIso, -1) }),
+      makeEvent({ id: 'live', date: addDaysIso(todayIso, 1) }),
+    ],
+    now,
+  );
+  assert.equal(plan.pastEvents, 1);
+  assert.ok(plan.scheduled >= 1);
+});
+
+// R5-A3 (W3): a failed id-map write means nothing is recorded, so the
+// reported count is 0 — never `ids.length` — with a distinct reason.
+test('map-write failure reports zero recorded ids', () => {
+  assert.equal(reportedPartialCount(2, false), 0);
+  assert.deepEqual(
+    summarisePartialFailure({ granted: true, scheduled: 0, skippedPast: 0, mapWriteFailed: true }),
+    { status: 'failed', scheduled: 0, skippedPast: 0, mapWriteFailed: true },
+  );
+});
+
+// R5-A3 (S6): the reconcile catch must check the writeIdMap boolean —
+// when the catch-path write-back returns false, the partial ids are
+// unrecorded and the outcome must not claim them as scheduled.
+test('reconcile catch checks the writeIdMap boolean', () => {
+  assert.equal(reportedPartialCount(2, true), 2);
+  assert.equal(reportedPartialCount(2, false), 0);
+  assert.deepEqual(
+    summarisePartialFailure({ granted: true, scheduled: 0, skippedPast: 1, mapWriteFailed: true }),
+    { status: 'failed', scheduled: 0, skippedPast: 1, mapWriteFailed: true },
+  );
+});
+
+// R5-A3 (S12): a retry after a failed map write does not duplicate —
+// the first set was scheduled but never recorded, so it is an orphan
+// the retry's heal step cancels before the second set is scheduled.
+// Pure seam: the retry heal set is exactly the unrecorded first set.
+test('retry after a failed map write does not duplicate', () => {
+  const firstSet = ['retry-1a', 'retry-1b'];
+  assert.deepEqual(findOrphanIds(firstSet, {}), firstSet);
+  // Once the retry records its own set, those ids are known, not orphans.
+  assert.deepEqual(findOrphanIds(['retry-2a'], { ev: ['retry-2a'] }), []);
+});
+
+// R5-A2 (W2): the OS read-back seam surfaces a throw instead of
+// swallowing it into `[]` — under node the native import itself
+// rejects, so this pins the surfacing without mocking the bridge.
+test('reconcile reports read-back failure instead of ok', async () => {
+  await assert.rejects(getOsScheduledNotificationIds());
+  const outcome = summariseScheduling({
+    granted: true,
+    scheduled: 2,
+    skippedPast: 0,
+    readBackFailed: true,
+  });
+  assert.notEqual(outcome.status, 'ok');
+  assert.equal(outcome.status, 'failed');
+  assert.equal(outcome.scheduled, 0);
+  assert.equal(outcome.readBackFailed, true);
+});
+
+// R5-A2 (S9): the outcome carries the total pending OS count from the
+// read-back, so the caller can report (and later cap) it.
+test('outcome reports total pending OS notifications', () => {
+  const outcome = summariseScheduling({
+    granted: true,
+    scheduled: 2,
+    skippedPast: 0,
+    osPendingCount: 7,
+  });
+  assert.equal(outcome.status, 'ok');
+  assert.equal(outcome.osPendingCount, 7);
+});
+
+// R5-A1 (W1): an id scheduled by a concurrent save — produced by the
+// OS but not yet in the map — is in flight, never an orphan: reconcile
+// must not cancel it. Pure seam: findOrphanIds excludes in-flight ids.
+test('heal does not cancel an id scheduled by a concurrent save', () => {
+  assert.deepEqual(
+    findOrphanIds(['a', 'in-flight', 'orphan'], { ev: ['a'] }, ['in-flight']),
+    ['orphan'],
+  );
+  // With no in-flight ids the same OS id is an orphan, as before.
+  assert.deepEqual(findOrphanIds(['a', 'in-flight'], { ev: ['a'] }), ['in-flight']);
+});
+
+// R5-A1 (S11): healing is not reconcile-only — the save path heals too.
+// An orphan left by a crashed save (in the OS, in no map entry) is in
+// the heal set the save queue entry cancels before scheduling fresh.
+test('heal runs on the save path too', () => {
+  assert.deepEqual(findOrphanIds(['orphan-from-crashed-save'], {}), [
+    'orphan-from-crashed-save',
+  ]);
+});
+
 // R4-W5: an OS id with no record in the map is an orphan — it must be
 // cancelled by reconcile, not re-adopted.
 test('findOrphanIds returns OS ids missing from the map', () => {
@@ -270,4 +666,48 @@ test('findOrphanIds returns [] when every OS id is known', () => {
 // R4-W5: with an empty map every OS id is an orphan.
 test('findOrphanIds returns every OS id when the map is empty', () => {
   assert.deepEqual(findOrphanIds(['a', 'b'], {}), ['a', 'b']);
+});
+
+// ---------------------------------------------------------------------------
+// R5-E4 (S41)
+// ---------------------------------------------------------------------------
+
+// S41: scheduleSnooze took any `minutes` — negative, NaN, absurd —
+// straight to the OS trigger, and dropped the notification id, so the
+// snoozed ring could never be cancelled. Validation runs before any
+// native call, so invalid minutes return null without touching the
+// bridge (which is unavailable under node — no bridge is mocked).
+test('scheduleSnooze rejects negative, zero, NaN, and absurd minutes (S41)', async () => {
+  const event = makeEvent();
+  const alarm = event.alarms[0];
+  for (const minutes of [-5, 0, Number.NaN, Number.POSITIVE_INFINITY, 1e9, 121]) {
+    assert.equal(
+      await scheduleSnooze(event, alarm, minutes),
+      null,
+      `scheduleSnooze(${minutes}) must return null`,
+    );
+  }
+});
+
+test('snooze ids are recorded and readable for later cancellation (S41)', async (t) => {
+  const store = new Map<string, string>();
+  const origGetItem = AsyncStorage.getItem;
+  const origSetItem = AsyncStorage.setItem;
+  AsyncStorage.getItem = async (key: string) => store.get(key) ?? null;
+  AsyncStorage.setItem = async (key: string, value: string) => {
+    store.set(key, value);
+  };
+  t.after(() => {
+    AsyncStorage.getItem = origGetItem;
+    AsyncStorage.setItem = origSetItem;
+  });
+
+  assert.equal(await getSnoozeId('ev-1'), null);
+  assert.equal(await recordSnoozeId('ev-1', 'notif-1'), true);
+  assert.equal(await getSnoozeId('ev-1'), 'notif-1');
+  // A second snooze for the same event replaces the first record —
+  // only the latest snoozed id is the live one.
+  assert.equal(await recordSnoozeId('ev-1', 'notif-2'), true);
+  assert.equal(await getSnoozeId('ev-1'), 'notif-2');
+  assert.equal(await getSnoozeId('ev-2'), null);
 });

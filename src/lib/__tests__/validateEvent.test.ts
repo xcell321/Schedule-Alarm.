@@ -1,12 +1,23 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  isDateTimeUnchanged,
   isValidDateString,
   isValidTimeString,
   validateEventInput,
   validateStoredEvent,
 } from '../validateEvent';
+import { isEventStartFuture, isPastEvent } from '../alarmTimes';
+import { addDaysIso, toLocalIsoDate } from '../dates';
+import { newAlarm, withAllAlarmsDisabled } from '../types';
 import type { ScheduleEvent } from '../types';
+
+/** A date `daysAhead` from today, computed from the test's `now` —
+// never a fixed calendar date. */
+function futureIso(daysAhead: number): string {
+  const now = new Date();
+  return toLocalIsoDate(new Date(now.getFullYear(), now.getMonth(), now.getDate() + daysAhead));
+}
 
 function validStoredRow(): Record<string, unknown> {
   return {
@@ -58,11 +69,50 @@ test('isValidTimeString requires strict HH:MM in range', () => {
   assert.equal(isValidTimeString(''), false);
 });
 
+test('validateEventInput accepts a late-night event whose end wraps past midnight', () => {
+  assert.deepEqual(
+    validateEventInput({
+      title: 'Night Class',
+      date: futureIso(3),
+      startTime: '23:30',
+      endTime: '00:30',
+      endTimeNextDay: true,
+    }),
+    [],
+  );
+});
+
+test('validateEventInput still rejects a bare 00:30 end without the next-day flag', () => {
+  const errors = validateEventInput({
+    title: 'Night Class',
+    date: futureIso(3),
+    startTime: '23:30',
+    endTime: '00:30',
+  });
+  assert.equal(errors.length, 1);
+  assert.match(errors[0], /end/i);
+});
+
+test('validateStoredEvent keeps a stored late-night event flagged next-day', () => {
+  const row = validStoredRow();
+  row.startTime = '23:30';
+  row.endTime = '00:30';
+  row.endTimeNextDay = true;
+  const result = validateStoredEvent(row);
+  assert.notEqual(result, null);
+  assert.equal((result as ScheduleEvent).endTimeNextDay, true);
+
+  const unflagged = validStoredRow();
+  unflagged.startTime = '23:30';
+  unflagged.endTime = '00:30';
+  assert.equal(validateStoredEvent(unflagged), null);
+});
+
 test('validateEventInput accepts a valid event', () => {
   assert.deepEqual(
     validateEventInput({
       title: 'IAS 301 Lab',
-      date: '2026-12-14',
+      date: futureIso(3),
       startTime: '08:00',
       endTime: '10:00',
     }),
@@ -70,10 +120,78 @@ test('validateEventInput accepts a valid event', () => {
   );
 });
 
+// S26: a past date is a field error at validation time — the user sees
+// the hint before submitting, not only a submit-time Alert.
+test('past date is flagged before submit', () => {
+  const now = new Date();
+  const yesterday = addDaysIso(toLocalIsoDate(now), -1);
+  const errors = validateEventInput(
+    { title: 'IAS 301 Lab', date: yesterday, startTime: '08:00', endTime: '10:00' },
+    { now },
+  );
+  assert.ok(errors.some((e) => /already passed/i.test(e)));
+});
+
+// S26: a title-only edit of a past event is allowed — the date/time did
+// not change, so the past-date rule does not refuse it.
+test('title-only edit of a past event is allowed', () => {
+  const now = new Date();
+  const yesterday = addDaysIso(toLocalIsoDate(now), -1);
+  const original = { date: yesterday, startTime: '08:00', endTime: '10:00' };
+  const errors = validateEventInput(
+    { title: 'IAS 301 Lab (renamed)', date: yesterday, startTime: '08:00', endTime: '10:00' },
+    { now, original },
+  );
+  assert.ok(!errors.some((e) => /already passed/i.test(e)));
+
+  // But moving the date to a different past date is still refused.
+  const moved = validateEventInput(
+    { title: 'IAS 301 Lab', date: addDaysIso(toLocalIsoDate(now), -2), startTime: '08:00', endTime: '10:00' },
+    { now, original },
+  );
+  assert.ok(moved.some((e) => /already passed/i.test(e)));
+});
+
+test('isDateTimeUnchanged compares date, times, and the next-day flag', () => {
+  const base = { date: '2026-12-14', startTime: '08:00', endTime: '10:00' };
+  assert.equal(isDateTimeUnchanged(base, { ...base }), true);
+  assert.equal(isDateTimeUnchanged(base, { ...base, date: '2026-12-15' }), false);
+  assert.equal(isDateTimeUnchanged(base, { ...base, startTime: '09:00' }), false);
+  assert.equal(
+    isDateTimeUnchanged({ ...base, endTimeNextDay: true }, { ...base, endTimeNextDay: false }),
+    false,
+  );
+});
+
+// S27: an event whose start is still in the future but whose alarm
+// ring times have all passed saves as a record — alarms off, no refusal.
+test('future event with all alarm times past can be saved as a record', () => {
+  const now = new Date();
+  const lateTonight = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 0);
+  const tomorrowIso = addDaysIso(toLocalIsoDate(lateTonight), 1);
+  const event: ScheduleEvent = {
+    id: 'test-event',
+    title: 'Early Class',
+    date: tomorrowIso,
+    startTime: '08:00',
+    endTime: '09:00',
+    location: '',
+    repeatWeekdays: [],
+    alarms: [{ ...newAlarm(600), enabled: true }], // rings 22:00 tonight — past at 23:00
+    createdAt: new Date().toISOString(),
+  };
+  assert.equal(isPastEvent(event, lateTonight), true);
+  assert.equal(isEventStartFuture(event, lateTonight), true);
+
+  const record = withAllAlarmsDisabled(event);
+  assert.ok(record.alarms.every((a) => a.enabled === false));
+  assert.equal(isPastEvent(record, lateTonight), false);
+});
+
 test('validateEventInput rejects end time at or before start time', () => {
   const errors = validateEventInput({
     title: 'IAS 301 Lab',
-    date: '2026-12-14',
+    date: futureIso(3),
     startTime: '08:00',
     endTime: '07:00',
   });
@@ -83,7 +201,7 @@ test('validateEventInput rejects end time at or before start time', () => {
   assert.deepEqual(
     validateEventInput({
       title: 'IAS 301 Lab',
-      date: '2026-12-14',
+      date: futureIso(3),
       startTime: '08:00',
       endTime: '08:00',
     }).length,
@@ -145,4 +263,86 @@ test('validateStoredEvent returns null for invalid date, times, repeat or alarm 
   assert.equal(validateStoredEvent(null), null);
   assert.equal(validateStoredEvent('not an object'), null);
   assert.equal(validateStoredEvent([]), null);
+});
+
+// ---------------------------------------------------------------------------
+// R5-E4 (S36, S37)
+// ---------------------------------------------------------------------------
+
+// S36: stored-alarm validation used to check type only — a negative or
+// day-scale offset, an absurd snooze, or an unknown ringtone sailed
+// through and was stored as a real alarm.
+test('validateStoredEvent rejects out-of-range offsetMinutes (S36)', () => {
+  for (const offset of [-999999, -1, 1441, 1e9]) {
+    const row = validStoredRow();
+    (row.alarms as Array<Record<string, unknown>>)[0].offsetMinutes = offset;
+    assert.equal(validateStoredEvent(row), null, `offsetMinutes ${offset} must be rejected`);
+  }
+  for (const offset of [0, 120, 1440]) {
+    const row = validStoredRow();
+    (row.alarms as Array<Record<string, unknown>>)[0].offsetMinutes = offset;
+    assert.notEqual(validateStoredEvent(row), null, `offsetMinutes ${offset} must be accepted`);
+  }
+  // Minutes are whole: a fractional offset is not a real alarm time.
+  const fractional = validStoredRow();
+  (fractional.alarms as Array<Record<string, unknown>>)[0].offsetMinutes = 120.5;
+  assert.equal(validateStoredEvent(fractional), null);
+});
+
+test('validateStoredEvent rejects out-of-range snoozeMinutes (S36)', () => {
+  for (const snooze of [-1, 121, 1e9]) {
+    const row = validStoredRow();
+    (row.alarms as Array<Record<string, unknown>>)[0].snoozeMinutes = snooze;
+    assert.equal(validateStoredEvent(row), null, `snoozeMinutes ${snooze} must be rejected`);
+  }
+  for (const snooze of [0, 10, 120]) {
+    const row = validStoredRow();
+    (row.alarms as Array<Record<string, unknown>>)[0].snoozeMinutes = snooze;
+    assert.notEqual(validateStoredEvent(row), null, `snoozeMinutes ${snooze} must be accepted`);
+  }
+});
+
+test('validateStoredEvent rejects an unknown ringtoneId (S36)', () => {
+  const row = validStoredRow();
+  (row.alarms as Array<Record<string, unknown>>)[0].ringtoneId = 'no-such-tone';
+  assert.equal(validateStoredEvent(row), null);
+
+  for (const id of ['morning-bell', 'gentle-chime', 'sunrise', 'loud-beep']) {
+    const known = validStoredRow();
+    (known.alarms as Array<Record<string, unknown>>)[0].ringtoneId = id;
+    assert.notEqual(validateStoredEvent(known), null, `ringtoneId ${id} must be accepted`);
+  }
+});
+
+// S37: the form validator covered dates and times only — a bad repeat
+// day, an over-long title/location, or a broken alarm passed straight
+// through to the save.
+test('validateEventInput rejects bad repeat days and over-long titles/locations (S37)', () => {
+  const base = {
+    title: 'IAS 301 Lab',
+    date: futureIso(3),
+    startTime: '08:00',
+    endTime: '10:00',
+  };
+  for (const repeatWeekdays of [[7], [-1], [1.5], [1, 1]]) {
+    const errors = validateEventInput({ ...base, repeatWeekdays });
+    assert.ok(errors.length > 0, `repeatWeekdays ${JSON.stringify(repeatWeekdays)} must be rejected`);
+  }
+  assert.deepEqual(validateEventInput({ ...base, repeatWeekdays: [1, 3] }), []);
+  assert.deepEqual(validateEventInput({ ...base, repeatWeekdays: [] }), []);
+
+  const longTitle = validateEventInput({ ...base, title: 'x'.repeat(101) });
+  assert.ok(longTitle.some((e) => /title/i.test(e) && /at most/i.test(e)));
+  const longLocation = validateEventInput({ ...base, location: 'x'.repeat(101) });
+  assert.ok(longLocation.some((e) => /location/i.test(e) && /at most/i.test(e)));
+  assert.deepEqual(
+    validateEventInput({ ...base, title: 'x'.repeat(100), location: 'y'.repeat(100) }),
+    [],
+  );
+
+  const badOffset = validateEventInput({ ...base, alarms: [{ ...newAlarm(120), offsetMinutes: -999999 }] });
+  assert.ok(badOffset.length > 0);
+  const badTone = validateEventInput({ ...base, alarms: [{ ...newAlarm(120), ringtoneId: 'no-such-tone' }] });
+  assert.ok(badTone.length > 0);
+  assert.deepEqual(validateEventInput({ ...base, alarms: [newAlarm(120)] }), []);
 });

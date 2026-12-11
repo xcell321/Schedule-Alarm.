@@ -1,37 +1,54 @@
-import { Pressable, View } from 'react-native';
+import { useEffect, useRef } from 'react';
+import { Animated, Pressable } from 'react-native';
 import { colors } from '../theme';
 
 type Props = {
   value: boolean;
   onChange: (next: boolean) => void;
   label?: string;
+  /** While true the switch cannot be tapped (a reschedule is in flight). */
+  disabled?: boolean;
 };
 
-/** 48x28 switch — navy when on, light grey when off (Figma toggle). */
-export default function Toggle({ value, onChange, label }: Props) {
+/** 48x28 switch — navy when on, light grey when off (Figma toggle).
+ * The knob slides on an Animated value (S18), never an instant
+ * alignSelf jump. */
+export default function Toggle({ value, onChange, label, disabled = false }: Props) {
+  const translateX = useRef(new Animated.Value(value ? 20 : 0)).current;
+
+  useEffect(() => {
+    Animated.timing(translateX, {
+      toValue: value ? 20 : 0,
+      duration: 150,
+      useNativeDriver: true,
+    }).start();
+  }, [value, translateX]);
+
   return (
     <Pressable
       onPress={() => onChange(!value)}
+      disabled={disabled}
       accessibilityRole="switch"
-      accessibilityState={{ checked: value }}
+      accessibilityState={{ checked: value, disabled }}
       accessibilityLabel={label}
       hitSlop={8}
-      style={{
+      style={({ pressed }) => ({
         width: 48,
         height: 28,
         borderRadius: 14,
         backgroundColor: value ? colors.navy : colors.toggleOff,
         justifyContent: 'center',
         paddingHorizontal: 3,
-      }}
+        opacity: disabled ? 0.5 : pressed ? 0.75 : 1,
+      })}
     >
-      <View
+      <Animated.View
         style={{
           width: 22,
           height: 22,
           borderRadius: 11,
           backgroundColor: colors.white,
-          alignSelf: value ? 'flex-end' : 'flex-start',
+          transform: [{ translateX }],
         }}
       />
     </Pressable>

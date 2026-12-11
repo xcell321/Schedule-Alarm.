@@ -1,14 +1,18 @@
-import { useMemo, useState } from 'react';
-import { Pressable, ScrollView, Text, View } from 'react-native';
+import { useEffect, useMemo, useState } from 'react';
+import { AppState, Platform, Pressable, SafeAreaView, ScrollView, Text, View } from 'react-native';
+import * as Linking from 'expo-linking';
 import type { AlarmSetting, ScheduleEvent } from '../lib/types';
+import type { ScheduleOutcome } from '../lib/notifications';
 import { formatDateLong, formatTime12h } from '../lib/parseSchedule';
-import { computeAlarmTimes, occursOn } from '../lib/alarmTimes';
+import { computeUpcoming, occursOn, ringTimeDisplay } from '../lib/alarmTimes';
 import { addDaysIso, monthGridFor, toLocalIsoDate, weekDates } from '../lib/dates';
 import BottomNav, { type NavTab } from '../components/BottomNav';
 import EventCard from '../components/EventCard';
 import Logo from '../components/Logo';
+import SchedulingStatusBanner from '../components/SchedulingStatusBanner';
 import Toggle from '../components/Toggle';
 import { colors, hhmm, radius, shadow, spacing } from '../theme';
+import { greetingForNow } from '../lib/greeting';
 
 // Monday-first weekday labels for the week strip (weekDates is Monday-first).
 const WEEKDAY_LABELS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
@@ -19,13 +23,13 @@ type Props = {
   onAdd: () => void;
   onToggleAlarm: (event: ScheduleEvent, alarm: AlarmSetting, next: boolean) => Promise<void>;
   onRequestPermissions: () => Promise<boolean | undefined>;
-  /** Latest scheduling outcome; Task 9 renders the status banner from it. */
-  alarmStatus?: 'ok' | 'denied' | 'failed' | 'unknown';
+  /** Latest scheduling outcome; the status banner renders from it (C5/S25). */
+  scheduleOutcome?: ScheduleOutcome | null;
   /** Corrupt stored rows dropped by the last load; Task 13 renders the notice from it. */
   droppedCount?: number;
 };
 
-export default function HomeScreen({ events, onOpenEvent, onAdd, onToggleAlarm, onRequestPermissions, alarmStatus, droppedCount }: Props) {
+export default function HomeScreen({ events, onOpenEvent, onAdd, onToggleAlarm, onRequestPermissions, scheduleOutcome, droppedCount }: Props) {
   const [tab, setTab] = useState<NavTab>('home');
   const [selectedDate, setSelectedDate] = useState(() => toLocalIsoDate(new Date()));
   const [weekAnchor, setWeekAnchor] = useState(() => weekDates(toLocalIsoDate(new Date()))[0]);
@@ -35,6 +39,20 @@ export default function HomeScreen({ events, onOpenEvent, onAdd, onToggleAlarm, 
   });
   // Result of the last "Check alarm permissions" tap; null until checked.
   const [permissionResult, setPermissionResult] = useState<boolean | null>(null);
+  /** Clock tick (W8): "Upcoming alarms" recomputes as time passes,
+   * not only when the events change — a row leaves once its ring time
+   * is past. Refreshed every 30s and on foreground. */
+  const [now, setNow] = useState(() => new Date());
+  useEffect(() => {
+    const timer = setInterval(() => setNow(new Date()), 30_000);
+    const sub = AppState.addEventListener('change', (state) => {
+      if (state === 'active') setNow(new Date());
+    });
+    return () => {
+      clearInterval(timer);
+      sub.remove();
+    };
+  }, []);
 
   const selectDate = (iso: string) => {
     setSelectedDate(iso);
@@ -79,13 +97,7 @@ export default function HomeScreen({ events, onOpenEvent, onAdd, onToggleAlarm, 
     [events, selectedDate],
   );
 
-  const upcoming = useMemo(() => {
-    const rows: { event: ScheduleEvent; alarm: AlarmSetting; at: Date }[] = [];
-    for (const event of events) {
-      for (const { alarm, at } of computeAlarmTimes(event)) rows.push({ event, alarm, at });
-    }
-    return rows.sort((a, b) => a.at.getTime() - b.at.getTime()).slice(0, 4);
-  }, [events]);
+  const upcoming = useMemo(() => computeUpcoming(events, now), [events, now]);
 
   const monthEvents = useMemo(() => {
     const set = new Set<number>();
@@ -101,14 +113,14 @@ export default function HomeScreen({ events, onOpenEvent, onAdd, onToggleAlarm, 
   const dayHeading = isToday ? 'Today' : formatDateLong(selectedDate);
 
   return (
-    <View style={{ flex: 1, backgroundColor: colors.bg }}>
-      <ScrollView contentContainerStyle={{ padding: spacing.lg, paddingBottom: 24 }}>
+    <SafeAreaView style={{ flex: 1, backgroundColor: colors.bg }}>
+      <ScrollView contentContainerStyle={{ padding: spacing.lg, paddingBottom: 120 }}>
         {/* header */}
         <View style={{ flexDirection: 'row', alignItems: 'center' }}>
           <Logo size={36} />
           <View style={{ marginLeft: 12, flex: 1 }}>
-            <Text style={{ fontSize: 14, color: colors.muted }}>Good morning,</Text>
-            <Text style={{ fontSize: 30, fontWeight: '700', color: colors.ink }}>Edsiel</Text>
+            <Text style={{ fontSize: 14, color: colors.muted }}>{greetingForNow()},</Text>
+            <Text style={{ fontSize: 30, fontWeight: '700', color: colors.ink }} maxFontSizeMultiplier={1.3}>Edsiel</Text>
           </View>
           <View
             style={{
@@ -123,6 +135,33 @@ export default function HomeScreen({ events, onOpenEvent, onAdd, onToggleAlarm, 
             <Text style={{ fontSize: 18, fontWeight: '700', color: colors.white }}>E</Text>
           </View>
         </View>
+
+        {/* scheduling-status banner (B3/C5): one shared banner, above the
+        tabs so every Home tab sees it — and truthful about partial
+        failures, not only when the alarm is not set. */}
+        <SchedulingStatusBanner outcome={scheduleOutcome ?? null} />
+
+        {/* dropped-corrupt-row notice (B4): one line, once per launch —
+        above the day list so it cannot fall below the fold (S17). */}
+        {droppedCount !== undefined && droppedCount > 0 && (
+          <View
+            accessibilityRole="alert"
+            style={{
+              backgroundColor: colors.amberSoft,
+              borderRadius: 18,
+              paddingVertical: 10,
+              paddingHorizontal: 16,
+              alignItems: 'center',
+              marginBottom: 12,
+            }}
+          >
+            <Text style={{ fontSize: 13, color: colors.navy, textAlign: 'center' }}>
+              {droppedCount === 1
+                ? '1 damaged event was removed.'
+                : `${droppedCount} damaged events were removed.`}
+            </Text>
+          </View>
+        )}
 
         {tab === 'home' && (
           <>
@@ -162,10 +201,12 @@ export default function HomeScreen({ events, onOpenEvent, onAdd, onToggleAlarm, 
                 return (
                   <Pressable
                     key={date}
+                    accessibilityLabel={formatDateLong(date)}
+                    accessibilityRole="button"
                     onPress={() => selectDate(date)}
                     style={{
                       width: 44,
-                      height: 58,
+                      minHeight: 58,
                       borderRadius: radius.sm,
                       backgroundColor: selected ? colors.navy : colors.white,
                       borderWidth: selected ? 0 : 1,
@@ -174,7 +215,7 @@ export default function HomeScreen({ events, onOpenEvent, onAdd, onToggleAlarm, 
                       justifyContent: 'center',
                     }}
                   >
-                    <Text style={{ fontSize: 11, fontWeight: '500', color: selected ? colors.white : colors.muted }}>
+                    <Text style={{ fontSize: 13, fontWeight: '500', color: selected ? colors.white : colors.muted }}>
                       {WEEKDAY_LABELS[i]}
                     </Text>
                     <Text
@@ -206,6 +247,14 @@ export default function HomeScreen({ events, onOpenEvent, onAdd, onToggleAlarm, 
                 }}
               >
                 <Text style={{ fontSize: 14, color: colors.muted }}>Nothing scheduled for this day.</Text>
+                <Pressable
+                  onPress={onAdd}
+                  accessibilityRole="button"
+                  accessibilityLabel="Add event"
+                  style={({ pressed }) => ({ marginTop: 12, alignItems: 'center', opacity: pressed ? 0.7 : 1 })}
+                >
+                  <Text style={{ fontSize: 14, fontWeight: '600', color: colors.navy }}>+ Add event</Text>
+                </Pressable>
               </View>
             ) : (
               dayEvents.map((event, i) => (
@@ -218,95 +267,42 @@ export default function HomeScreen({ events, onOpenEvent, onAdd, onToggleAlarm, 
               ))
             )}
 
-            {/* scheduling-status banner (B3): only when the alarm is not set */}
-            {alarmStatus === 'denied' && (
-              <View
-                accessibilityRole="alert"
-                style={{
-                  backgroundColor: colors.amberSoft,
-                  borderRadius: 18,
-                  paddingVertical: 10,
-                  paddingHorizontal: 16,
-                  alignItems: 'center',
-                  marginBottom: 12,
-                }}
-              >
-                <Text style={{ fontSize: 12, color: colors.navy, textAlign: 'center' }}>
-                  Alarms are off — notifications are denied. Turn them on in Settings.
+            {/* upcoming alarms — the header hides with an empty list (W45) */}
+            {upcoming.length > 0 && (
+              <>
+                <Text style={{ fontSize: 18, fontWeight: '700', color: colors.ink, marginTop: 16, marginBottom: 12 }}>
+                  Upcoming alarms
                 </Text>
-              </View>
+                {upcoming.map(({ event, alarm, at, key }) => (
+                  <View
+                    key={key}
+                    style={{
+                      backgroundColor: colors.card,
+                      borderRadius: radius.md,
+                      borderWidth: 1,
+                      borderColor: colors.border,
+                      padding: 16,
+                      marginBottom: 12,
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      ...shadow,
+                    }}
+                  >
+                    <View style={{ flex: 1 }}>
+                      <Text style={{ fontSize: 16, fontWeight: '600', color: colors.ink }}>
+                        {ringTimeDisplay(at, alarm.offsetMinutes)}
+                      </Text>
+                      <Text style={{ fontSize: 13, color: colors.muted, marginTop: 2 }} numberOfLines={1} maxFontSizeMultiplier={1.5}>{event.title}</Text>
+                    </View>
+                    <Toggle
+                      value={alarm.enabled}
+                      onChange={(next) => void onToggleAlarm(event, alarm, next)}
+                      label={`Alarm for ${event.title}`}
+                    />
+                  </View>
+                ))}
+              </>
             )}
-            {alarmStatus === 'failed' && (
-              <View
-                accessibilityRole="alert"
-                style={{
-                  backgroundColor: colors.amberSoft,
-                  borderRadius: 18,
-                  paddingVertical: 10,
-                  paddingHorizontal: 16,
-                  alignItems: 'center',
-                  marginBottom: 12,
-                }}
-              >
-                <Text style={{ fontSize: 12, color: colors.navy, textAlign: 'center' }}>
-                  An alarm could not be scheduled — try again.
-                </Text>
-              </View>
-            )}
-
-            {/* dropped-corrupt-row notice (B4): one line, once per launch */}
-            {droppedCount !== undefined && droppedCount > 0 && (
-              <View
-                accessibilityRole="alert"
-                style={{
-                  backgroundColor: colors.amberSoft,
-                  borderRadius: 18,
-                  paddingVertical: 10,
-                  paddingHorizontal: 16,
-                  alignItems: 'center',
-                  marginBottom: 12,
-                }}
-              >
-                <Text style={{ fontSize: 12, color: colors.navy, textAlign: 'center' }}>
-                  {droppedCount === 1
-                    ? '1 damaged event was removed.'
-                    : `${droppedCount} damaged events were removed.`}
-                </Text>
-              </View>
-            )}
-
-            {/* upcoming alarms */}
-            <Text style={{ fontSize: 18, fontWeight: '700', color: colors.ink, marginTop: 16, marginBottom: 12 }}>
-              Upcoming alarms
-            </Text>
-            {upcoming.map(({ event, alarm, at }) => (
-              <View
-                key={alarm.id}
-                style={{
-                  backgroundColor: colors.card,
-                  borderRadius: radius.md,
-                  borderWidth: 1,
-                  borderColor: colors.border,
-                  padding: 16,
-                  marginBottom: 12,
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                  ...shadow,
-                }}
-              >
-                <View style={{ flex: 1 }}>
-                  <Text style={{ fontSize: 16, fontWeight: '600', color: colors.ink }}>
-                    {formatTime12h(hhmm(at))}
-                  </Text>
-                  <Text style={{ fontSize: 13, color: colors.muted, marginTop: 2 }}>{event.title}</Text>
-                </View>
-                <Toggle
-                  value={alarm.enabled}
-                  onChange={(next) => void onToggleAlarm(event, alarm, next)}
-                  label={`Alarm for ${event.title}`}
-                />
-              </View>
-            ))}
 
             {/* DND note + honest limit */}
             <View
@@ -318,13 +314,15 @@ export default function HomeScreen({ events, onOpenEvent, onAdd, onToggleAlarm, 
                 alignItems: 'center',
               }}
             >
-              <Text style={{ fontSize: 12, color: colors.navy, textAlign: 'center' }}>
-                All alarms ring on Silent &amp; Do Not Disturb
+              <Text style={{ fontSize: 13, color: colors.navy, textAlign: 'center' }}>
+                Alarms are best-effort — Do Not Disturb may silence them
               </Text>
             </View>
-            <Text style={{ fontSize: 12, color: colors.muted, textAlign: 'center', marginTop: 8 }}>
-              In-app alarm — not the system Clock. Add to Clock on Android for a backup.
-            </Text>
+            {Platform.OS === 'android' && (
+              <Text style={{ fontSize: 13, color: colors.muted, textAlign: 'center', marginTop: 8 }}>
+                In-app alarm — not the system Clock. Add to Clock on Android for a backup.
+              </Text>
+            )}
           </>
         )}
 
@@ -371,7 +369,7 @@ export default function HomeScreen({ events, onOpenEvent, onAdd, onToggleAlarm, 
             >
               <View style={{ flexDirection: 'row', marginBottom: 8 }}>
                 {['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].map((d) => (
-                  <Text key={d} style={{ flex: 1, textAlign: 'center', fontSize: 11, fontWeight: '600', color: colors.muted }}>
+                  <Text key={d} style={{ flex: 1, textAlign: 'center', fontSize: 13, fontWeight: '600', color: colors.muted }}>
                     {d}
                   </Text>
                 ))}
@@ -386,6 +384,8 @@ export default function HomeScreen({ events, onOpenEvent, onAdd, onToggleAlarm, 
                       <Pressable
                         key={di}
                         disabled={!date}
+                        accessibilityLabel={date ? formatDateLong(date) : undefined}
+                        accessibilityRole="button"
                         onPress={() => date && selectDate(date)}
                         style={{ flex: 1, alignItems: 'center', paddingVertical: 6 }}
                       >
@@ -407,10 +407,20 @@ export default function HomeScreen({ events, onOpenEvent, onAdd, onToggleAlarm, 
                             </Text>
                           </View>
                         )}
-                        {hasEvent && !selected && (
-                          <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: colors.amber, marginTop: 2 }} />
+                        {hasEvent && (
+                          <View
+                            style={{
+                              width: 6,
+                              height: 6,
+                              borderRadius: 3,
+                              // W34: the darker amber dot (5.02:1 on white);
+                              // on the selected navy day the dot is white
+                              // and is kept, never replaced by a spacer.
+                              backgroundColor: selected ? colors.white : colors.amberDark,
+                              marginTop: 2,
+                            }}
+                          />
                         )}
-                        {hasEvent && selected && <View style={{ height: 8 }} />}
                       </Pressable>
                     );
                   })}
@@ -432,7 +442,16 @@ export default function HomeScreen({ events, onOpenEvent, onAdd, onToggleAlarm, 
               />
             ))}
             {dayEvents.length === 0 && (
-              <Text style={{ fontSize: 14, color: colors.muted }}>Nothing scheduled for this day.</Text>
+              <Pressable
+                onPress={onAdd}
+                accessibilityRole="button"
+                accessibilityLabel="Add event"
+                style={({ pressed }) => ({ marginTop: 4, opacity: pressed ? 0.7 : 1 })}
+              >
+                <Text style={{ fontSize: 14, fontWeight: '600', color: colors.navy }}>
+                  Nothing scheduled for this day. + Add event
+                </Text>
+              </Pressable>
             )}
           </>
         )}
@@ -457,8 +476,8 @@ export default function HomeScreen({ events, onOpenEvent, onAdd, onToggleAlarm, 
                 Your schedules live only on this phone. No account, no sync, works offline.
               </Text>
               <Text style={{ fontSize: 13, color: colors.muted, marginTop: 6, lineHeight: 19 }}>
-                Alarms ring on Silent &amp; Do Not Disturb, but they need the phone on — they can&apos;t ring when it
-                is off.
+                Alarms are best-effort and may be delayed or silenced by Do Not Disturb or battery saving — and
+                they need the phone on, they can&apos;t ring when it is off.
               </Text>
             </View>
             <Pressable
@@ -475,7 +494,7 @@ export default function HomeScreen({ events, onOpenEvent, onAdd, onToggleAlarm, 
             >
               <Text style={{ fontSize: 15, fontWeight: '600', color: colors.navy }}>Check alarm permissions</Text>
               <Text style={{ fontSize: 13, color: colors.muted, marginTop: 4 }}>
-                Makes sure alarms can ring on Silent &amp; Do Not Disturb.
+                Makes sure alarms can ring — check notification permission.
               </Text>
               {permissionResult !== null && (
                 <Text style={{ fontSize: 13, color: colors.muted, marginTop: 4 }}>
@@ -483,10 +502,35 @@ export default function HomeScreen({ events, onOpenEvent, onAdd, onToggleAlarm, 
                 </Text>
               )}
             </Pressable>
+            {/* W49: a denied permission cannot be re-asked in-app — this
+            is the way back to Settings. A sibling Pressable, never
+            nested inside the check card above. */}
+            {permissionResult === false && (
+              <Pressable
+                onPress={() => void Linking.openSettings()}
+                accessibilityRole="button"
+                accessibilityLabel="Open Settings to allow notifications"
+                style={({ pressed }) => ({
+                  backgroundColor: colors.card,
+                  borderRadius: radius.lg,
+                  borderWidth: 1,
+                  borderColor: colors.border,
+                  padding: 16,
+                  marginTop: 12,
+                  opacity: pressed ? 0.85 : 1,
+                  ...shadow,
+                })}
+              >
+                <Text style={{ fontSize: 15, fontWeight: '600', color: colors.navy }}>Open Settings</Text>
+                <Text style={{ fontSize: 13, color: colors.muted, marginTop: 4 }}>
+                  Notifications are denied — allow them in Settings so alarms can ring.
+                </Text>
+              </Pressable>
+            )}
           </>
         )}
       </ScrollView>
       <BottomNav active={tab} onNavigate={setTab} onAdd={onAdd} />
-    </View>
+    </SafeAreaView>
   );
 }

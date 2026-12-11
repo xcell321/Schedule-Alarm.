@@ -1,8 +1,8 @@
 import { Pressable, Text, View } from 'react-native';
 import type { AlarmSetting, ScheduleEvent } from '../lib/types';
 import { formatTime12h } from '../lib/parseSchedule';
-import { computeAlarmTimes } from '../lib/alarmTimes';
-import { colors, hhmm, offsetShort, radius, shadow } from '../theme';
+import { eventAlarmChip, ringTimeDisplay } from '../lib/alarmTimes';
+import { colors, offsetShort, radius, shadow } from '../theme';
 
 type Props = {
   event: ScheduleEvent;
@@ -16,13 +16,13 @@ type Props = {
  * "Alarm 6:00 AM · 2h before". Data comes from the event — nothing hardcoded.
  */
 export default function EventCard({ event, accent = 'navy', onPress }: Props) {
-  const first = computeAlarmTimes(event)[0];
+  const chip = eventAlarmChip(event);
 
   return (
     <Pressable
       onPress={onPress}
       accessibilityRole="button"
-      style={{
+      style={({ pressed }) => ({
         backgroundColor: colors.card,
         borderRadius: radius.lg,
         borderWidth: 1,
@@ -30,8 +30,9 @@ export default function EventCard({ event, accent = 'navy', onPress }: Props) {
         padding: 16,
         paddingLeft: 22,
         marginBottom: 12,
+        opacity: pressed ? 0.85 : 1,
         ...shadow,
-      }}
+      })}
     >
       {/* side accent bar */}
       <View
@@ -45,12 +46,12 @@ export default function EventCard({ event, accent = 'navy', onPress }: Props) {
           backgroundColor: accent === 'navy' ? colors.navy : colors.amber,
         }}
       />
-      <Text style={{ fontSize: 16, fontWeight: '600', color: colors.ink }}>{event.title}</Text>
+      <Text style={{ fontSize: 16, fontWeight: '600', color: colors.ink }} numberOfLines={1} maxFontSizeMultiplier={1.5}>{event.title}</Text>
       <Text style={{ fontSize: 13, color: colors.muted, marginTop: 4 }}>
         {formatTime12h(event.startTime)} – {formatTime12h(event.endTime)}
         {event.location ? ` · ${event.location}` : ''}
       </Text>
-      {first ? (
+      {chip.kind === 'future' ? (
         <View
           style={{
             alignSelf: 'flex-start',
@@ -61,8 +62,8 @@ export default function EventCard({ event, accent = 'navy', onPress }: Props) {
             marginTop: 10,
           }}
         >
-          <Text style={{ fontSize: 12, fontWeight: '600', color: colors.navy }}>
-            Alarm {formatTime12h(hhmm(first.at))} · {offsetShort(first.alarm.offsetMinutes)} before
+          <Text style={{ fontSize: 13, fontWeight: '600', color: colors.navy }}>
+            Alarm {ringTimeDisplay(chip.at, chip.alarm.offsetMinutes)} · {offsetShort(chip.alarm.offsetMinutes)} before
           </Text>
         </View>
       ) : (
@@ -76,7 +77,10 @@ export default function EventCard({ event, accent = 'navy', onPress }: Props) {
             marginTop: 10,
           }}
         >
-          <Text style={{ fontSize: 12, fontWeight: '600', color: colors.muted }}>No alarm set</Text>
+          {/* W6: a past event whose alarms are still ON is expired — never "No alarm set". */}
+          <Text style={{ fontSize: 13, fontWeight: '600', color: colors.mutedDark }}>
+            {chip.kind === 'passed' ? 'Alarm passed' : 'No alarm set'}
+          </Text>
         </View>
       )}
     </Pressable>

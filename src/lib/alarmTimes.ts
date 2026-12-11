@@ -9,7 +9,9 @@
 // occurrences with `at > now` are returned, so the list is future-only.
 
 import type { AlarmSetting, ScheduleEvent } from './types';
+import { MS_PER_MINUTE } from './constants';
 import { addDaysIso, toLocalIsoDate } from './dates';
+import { formatDateLong, formatTime12h } from './parseSchedule';
 
 export { alarmLabel } from './types';
 
@@ -71,7 +73,7 @@ export function computeAlarmTimes(
 
   const pushForStart = (start: Date): void => {
     for (const alarm of enabled) {
-      const at = new Date(start.getTime() - alarm.offsetMinutes * 60_000);
+      const at = new Date(start.getTime() - alarm.offsetMinutes * MS_PER_MINUTE);
       if (at.getTime() > now.getTime()) times.push({ alarm, at });
     }
   };
@@ -105,4 +107,96 @@ export function computeAlarmTimes(
 export function isPastEvent(event: ScheduleEvent, now: Date = new Date()): boolean {
   const hasEnabledAlarm = event.alarms.some((alarm) => alarm.enabled);
   return hasEnabledAlarm && computeAlarmTimes(event, now).length === 0;
+}
+
+/**
+ * The first future ring time for an event, or null when nothing will
+ * ring (S43/D4): callers that only need the next alarm must not
+ * expand the full 28-day window to read `[0]`.
+ */
+export function firstFutureAlarmTime(
+  event: ScheduleEvent,
+  now: Date = new Date(),
+): { alarm: AlarmSetting; at: Date } | null {
+  return computeAlarmTimes(event, now)[0] ?? null;
+}
+
+/**
+ * What the Home chip should say about an event (W6/D2): a future
+ * ring time, a past ON event ("passed" — never "No alarm set"), or
+ * no alarm at all (every alarm disabled / none configured).
+ */
+export function eventAlarmChip(
+  event: ScheduleEvent,
+  now: Date = new Date(),
+): { kind: 'future'; alarm: AlarmSetting; at: Date } | { kind: 'passed' } | { kind: 'none' } {
+  const first = firstFutureAlarmTime(event, now);
+  if (first) return { kind: 'future', alarm: first.alarm, at: first.at };
+  if (event.alarms.some((alarm) => alarm.enabled)) return { kind: 'passed' };
+  return { kind: 'none' };
+}
+
+/**
+ * Ring-time display (S19/D2): the clock time on its own when the ring
+ * falls on the occurrence day, plus the date ("10:00 PM · Fri, Dec 11,
+ * 2026") when the offset pushes the ring onto a different day.
+ */
+export function alarmTimeDisplay(at: Date, occurrenceDateIso: string): string {
+  const time = formatTime12h(
+    `${String(at.getHours()).padStart(2, '0')}:${String(at.getMinutes()).padStart(2, '0')}`,
+  );
+  if (toLocalIsoDate(at) === occurrenceDateIso) return time;
+  return `${time} · ${formatDateLong(toLocalIsoDate(at))}`;
+}
+
+/**
+ * Ring-time display from a ring time + the alarm's offset: the
+ * occurrence day is the ring day plus the offset, so a ring before
+ * midnight for a morning event shows its previous-evening date.
+ */
+export function ringTimeDisplay(at: Date, offsetMinutes: number): string {
+  const occurrence = new Date(at.getTime() + offsetMinutes * MS_PER_MINUTE);
+  return alarmTimeDisplay(at, toLocalIsoDate(occurrence));
+}
+
+/**
+ * Upcoming-alarms rows for Home (W8/W57/D4): every future ring time
+ * across all events, earliest first, capped at `limit`. Each row
+ * carries a key combining the alarm id with its occurrence date, so
+ * the same alarm ringing on two days never shares a React key.
+ */
+export function computeUpcoming(
+  events: ScheduleEvent[],
+  now: Date = new Date(),
+  limit: number = 4,
+): { event: ScheduleEvent; alarm: AlarmSetting; at: Date; key: string }[] {
+  const rows: { event: ScheduleEvent; alarm: AlarmSetting; at: Date; key: string }[] = [];
+  for (const event of events) {
+    for (const { alarm, at } of computeAlarmTimes(event, now)) {
+      rows.push({ event, alarm, at, key: `${alarm.id}:${toLocalIsoDate(at)}` });
+    }
+  }
+  return rows.sort((a, b) => a.at.getTime() - b.at.getTime()).slice(0, limit);
+}
+
+/**
+ * True when the event's start is still in the future (R5-C6/S27).
+ * An event can have a future start yet be `isPastEvent` — every ring
+ * time already passed — and such an event saves as a record (alarms
+ * off) instead of being refused outright.
+ */
+export function isEventStartFuture(event: ScheduleEvent, now: Date = new Date()): boolean {
+  return eventStart(event).getTime() > now.getTime();
+}
+
+/**
+ * Alarm-level past check (R5-C5/S5): true when THIS alarm has no
+ * future ring time — the gate for toggling one alarm ON. An event
+ * with one past and one future alarm time refuses the past toggle
+ * while allowing the future one; the event-level `isPastEvent` above
+ * cannot tell them apart. The probe forces the alarm enabled, so a
+ * currently-disabled alarm is judged on its ring time, not its state.
+ */
+export function isAlarmTimePast(event: ScheduleEvent, alarm: AlarmSetting, now: Date = new Date()): boolean {
+  return computeAlarmTimes({ ...event, alarms: [{ ...alarm, enabled: true }] }, now).length === 0;
 }

@@ -3,6 +3,7 @@
 // if no time is found on a line, no event is produced for it.
 
 import type { ParsedEvent } from './types';
+import { MAX_PARSE_CHARS, MAX_PARSE_LINES } from './constants';
 
 const MONTHS: Record<string, number> = {
   jan: 0, feb: 1, mar: 2, apr: 3, may: 4, jun: 5,
@@ -15,8 +16,15 @@ const WEEKDAY_WORDS: Record<string, number> = {
   fri: 5, friday: 5, sat: 6, saturday: 6,
 };
 
-// "Room 204", "Room 12B"
-const ROOM_RE = /\broom\s+\d+[a-z]?\b/i;
+// Built once at module load, not rebuilt per line (S44). Longest keys
+// first so "monday" wins over "mon"; the trailing `s?` accepts plurals.
+const WEEKDAY_WORD_RE = new RegExp(
+  `\\b(${Object.keys(WEEKDAY_WORDS).sort((a, b) => b.length - a.length).join('|')})(day)?s?\\b`,
+  'gi',
+);
+
+// "Room 204", "Room 12B", "Room 204-205"
+const ROOM_RE = /\broom\s+\d+[a-z]?(?:\s*-\s*\d+[a-z]?)?\b/i;
 // Standalone place names, only when they end the line (so "Lab" in a
 // title like "IAS 301 — Lab" is not stolen as a location).
 const PLACE_RE =
@@ -41,6 +49,8 @@ const H24_RE = /(\d{1,2}):(\d{2})\b/;
 interface FoundTime {
   start: string;
   end: string;
+  /** True when `end` wraps past midnight to the next day. */
+  endNextDay: boolean;
   /** [start, end) char offsets of the matched time text in the line. */
   span: [number, number];
 }
@@ -66,13 +76,22 @@ function addMinutes(time24: string, minutes: number): string {
 
 function findTime(line: string): FoundTime | null {
   const range = RANGE_RE.exec(line);
-  if (range) {
+  // A range is only a time range when it carries a time marker — a ":"
+  // or an am/pm on at least one side. Bare "11-12" (a date range) and
+  // "204-205" (a room range) are never times: single-time patterns are
+  // tried first, and a marker-less range is never fallen back to.
+  const rangeHasMarker =
+    !!range &&
+    (range[2] !== undefined || range[5] !== undefined || range[3] !== undefined || range[6] !== undefined);
+  if (range && rangeHasMarker) {
     const endAmpm = range[6] ?? range[3];
     const startAmpm = range[3] ?? range[6];
     const start = to24(Number(range[1]), Number(range[2] ?? 0), startAmpm);
     const end = to24(Number(range[4]), Number(range[5] ?? 0), endAmpm);
     if (start && end) {
-      return { start, end, span: [range.index, range.index + range[0].length] };
+      // Zero-padded "HH:MM" compares chronologically, so an end earlier
+      // than the start means it wrapped past midnight.
+      return { start, end, endNextDay: end < start, span: [range.index, range.index + range[0].length] };
     }
     // A range-looking match that is not a valid time is not a time at all;
     // fall through to the single-time patterns instead of giving up.
@@ -82,7 +101,8 @@ function findTime(line: string): FoundTime | null {
   if (ampm) {
     const start = to24(Number(ampm[1]), Number(ampm[2] ?? 0), ampm[3]);
     if (start) {
-      return { start, end: addMinutes(start, 60), span: [ampm.index, ampm.index + ampm[0].length] };
+      const end = addMinutes(start, 60);
+      return { start, end, endNextDay: end < start, span: [ampm.index, ampm.index + ampm[0].length] };
     }
   }
 
@@ -90,7 +110,8 @@ function findTime(line: string): FoundTime | null {
   if (h24) {
     const start = to24(Number(h24[1]), Number(h24[2]));
     if (start) {
-      return { start, end: addMinutes(start, 60), span: [h24.index, h24.index + h24[0].length] };
+      const end = addMinutes(start, 60);
+      return { start, end, endNextDay: end < start, span: [h24.index, h24.index + h24[0].length] };
     }
   }
   return null;
@@ -112,11 +133,17 @@ function findDate(line: string, baseDate: Date): { iso: string; span: [number, n
   if (slash) {
     let year = Number(slash[3]);
     if (year < 100) year += 2000;
-    const date = toIsoDate(year, Number(slash[1]) - 1, Number(slash[2]));
+    // Day first (DD/MM/YYYY), as used in the Philippines: group 1 is the
+    // day, group 2 the month.
+    const date = toIsoDate(year, Number(slash[2]) - 1, Number(slash[1]));
     if (date) return { iso: date, span: [slash.index, slash.index + slash[0].length] };
   }
   const named = MONTH_DATE_RE.exec(line);
   if (named) {
+    // "Dec 10-11" is a date range, not a single date — leave the whole
+    // range in the title instead of consuming "Dec 10" and letting the
+    // range regex eat "11-12" as a time.
+    if (/^\s*-\s*\d/.test(line.slice(named.index + named[0].length))) return null;
     const month = MONTHS[named[1].toLowerCase()];
     const year = named[3] ? Number(named[3]) : baseDate.getFullYear();
     const date = toIsoDate(year, month, Number(named[2]));
@@ -133,39 +160,43 @@ function findDate(line: string, baseDate: Date): { iso: string; span: [number, n
   return null;
 }
 
-/** Letter codes like "MWF" or "TTh": T followed by h is Thursday. */
+/**
+ * Letter codes like "MWF", "TTh" or "MTWHFSU", matched case-insensitively.
+ * "Th" is Thursday only (never Tue+Thu). A lone "U" is Sunday, and the
+ * standalone two-letter code "SU" is Sunday too — but inside a longer
+ * code the letters stay separate, so "MTWHFSU" is the full week.
+ */
 function parseLetterCodes(text: string): number[] {
   const found: number[] = [];
-  const m = /\b([MTWHFSU]{2,7})\b/.exec(text);
+  const m = /\b([MTWHFSU]{2,7})\b/i.exec(text);
   if (!m) return found;
-  const code = m[1];
+  const code = m[1].toUpperCase();
+  if (code === 'SU') return [0];
   for (let i = 0; i < code.length; i++) {
     const ch = code[i];
     if (ch === 'M') found.push(1);
     else if (ch === 'T') {
-      if (code[i + 1] === 'h') { found.push(4); i++; } else found.push(2);
+      if (code[i + 1] === 'H') { found.push(4); i++; } else found.push(2);
     } else if (ch === 'W') found.push(3);
     else if (ch === 'H') found.push(4);
     else if (ch === 'F') found.push(5);
     else if (ch === 'S') found.push(6);
+    else if (ch === 'U') found.push(0);
   }
   return found;
 }
 
 function findRepeat(text: string): { days: number[]; span: [number, number] | null } {
-  const wordRe = new RegExp(
-    `\\b(${Object.keys(WEEKDAY_WORDS).sort((a, b) => b.length - a.length).join('|')})(day)?\\b`,
-    'gi',
-  );
   const days: number[] = [];
   let first = -1;
   let last = -1;
-  let m: RegExpExecArray | null;
-  while ((m = wordRe.exec(text)) !== null) {
+  // matchAll on the shared regex: no per-call RegExp build, and no
+  // shared lastIndex state to reset between lines.
+  for (const m of text.matchAll(WEEKDAY_WORD_RE)) {
     const day = WEEKDAY_WORDS[m[1].toLowerCase()];
     if (day !== undefined && !days.includes(day)) days.push(day);
-    if (first === -1) first = m.index;
-    last = m.index + m[0].length;
+    if (first === -1) first = m.index ?? -1;
+    last = (m.index ?? 0) + m[0].length;
   }
   if (days.length > 0) {
     // Widen the span to swallow "every", "&", "/" and "," around the words.
@@ -182,7 +213,7 @@ function findRepeat(text: string): { days: number[]; span: [number, number] | nu
 
   const letters = parseLetterCodes(text);
   if (letters.length > 0) {
-    const m2 = /\b([MTWHFSU]{2,7})\b/.exec(text)!;
+    const m2 = /\b([MTWHFSU]{2,7})\b/i.exec(text)!;
     return { days: [...new Set(letters)].sort((a, b) => a - b), span: [m2.index, m2.index + m2[0].length] };
   }
 
@@ -206,16 +237,22 @@ function cleanTitle(text: string): string {
 }
 
 function parseLine(line: string, baseDate: Date): ParsedEvent | null {
-  const time = findTime(line);
-  if (!time) return null; // never hallucinate a time
-
+  // The date is removed first, then the time is found exactly once in
+  // the shortened line (S44) — its span is already in `rest` coordinates,
+  // so no second findTime call is needed to re-locate it.
   let rest = line;
   const date = findDate(line, baseDate);
   if (date) rest = removeSpan(rest, date.span);
-  // Re-find the time in the shortened line so offsets stay valid.
-  const timeInRest = findTime(rest);
-  const timeSpan = timeInRest ? timeInRest.span : time.span;
-  rest = removeSpan(rest, timeSpan);
+  const time = findTime(rest);
+  if (!time) return null; // never hallucinate a time
+  rest = removeSpan(rest, time.span);
+
+  // Repeat weekdays are read before the location is extracted, so a
+  // trailing weekday ("Lab at Gym Mon") survives as repeat data instead
+  // of being swallowed into the location. The date was already removed
+  // above, so the weekday in "Fri, Dec 11" is never mistaken for one.
+  const repeat = findRepeat(rest);
+  if (repeat.span) rest = removeSpan(rest, repeat.span);
 
   let location = '';
   const room = ROOM_RE.exec(rest);
@@ -226,14 +263,13 @@ function parseLine(line: string, baseDate: Date): ParsedEvent | null {
     const place = PLACE_RE.exec(rest) ?? AT_PLACE_RE.exec(rest);
     if (place) {
       location = (place[1] ?? place[0]).trim();
-      rest = removeSpan(rest, [place.index, place.index + place[0].length]);
+      // "at Gym": the "at" belongs to the location phrase, not the title.
+      let start = place.index;
+      const atBefore = /\bat\s+$/i.exec(rest.slice(0, start));
+      if (atBefore) start = atBefore.index;
+      rest = removeSpan(rest, [start, place.index + place[0].length]);
     }
   }
-
-  // Repeat weekdays are read after the date is removed, so the weekday
-  // in "Fri, Dec 11" is never mistaken for a repeat.
-  const repeat = findRepeat(rest);
-  if (repeat.span) rest = removeSpan(rest, repeat.span);
 
   const title = cleanTitle(rest) || 'Untitled event';
   return {
@@ -241,9 +277,59 @@ function parseLine(line: string, baseDate: Date): ParsedEvent | null {
     date: date ? date.iso : toIsoDate(baseDate.getFullYear(), baseDate.getMonth(), baseDate.getDate())!,
     startTime: time.start,
     endTime: time.end,
+    endTimeNextDay: time.endNextDay,
     location,
     repeatWeekdays: repeat.days,
   };
+}
+
+/**
+ * Parse schedule text into events, reporting what was dropped.
+ * One event per line that has a time; lines without a time are listed in
+ * `dropped` instead of being lost silently. Input is bounded by the
+ * `MAX_PARSE_*` caps: only the capped prefix is parsed, and every line
+ * past the caps is reported in `dropped` too.
+ */
+export interface ParseResult {
+  events: ParsedEvent[];
+  /** Non-empty lines that produced no event, in input order. */
+  dropped: string[];
+  /** Number of dropped lines (`dropped.length`). */
+  droppedCount: number;
+}
+
+export function parseSchedule(text: string, baseDate: Date = new Date()): ParseResult {
+  const lines = text.split(/\r?\n/);
+  // Line cap: only the first MAX_PARSE_LINES lines are read.
+  const overLineCap = lines.slice(MAX_PARSE_LINES).filter((line) => line.trim() !== '');
+  const cappedLines = lines.slice(0, MAX_PARSE_LINES);
+  // Character cap: only the prefix that fits in MAX_PARSE_CHARS is read.
+  // The cap cuts between lines, never mid-line, so no half-line is parsed.
+  const kept: string[] = [];
+  let used = 0;
+  let cutAt = cappedLines.length;
+  for (let i = 0; i < cappedLines.length; i++) {
+    const cost = (kept.length === 0 ? 0 : 1) + cappedLines[i].length;
+    if (used + cost > MAX_PARSE_CHARS) {
+      cutAt = i;
+      break;
+    }
+    kept.push(cappedLines[i]);
+    used += cost;
+  }
+  const overCharCap = cappedLines.slice(cutAt).filter((line) => line.trim() !== '');
+
+  const events: ParsedEvent[] = [];
+  const unparsed: string[] = [];
+  for (const rawLine of kept) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const event = parseLine(line, baseDate);
+    if (event) events.push(event);
+    else unparsed.push(line);
+  }
+  const dropped = [...unparsed, ...overCharCap, ...overLineCap];
+  return { events, dropped, droppedCount: dropped.length };
 }
 
 /**
@@ -252,14 +338,7 @@ function parseLine(line: string, baseDate: Date): ParsedEvent | null {
  * today) when a line carries no date of its own.
  */
 export function parseScheduleText(text: string, baseDate: Date = new Date()): ParsedEvent[] {
-  const events: ParsedEvent[] = [];
-  for (const rawLine of text.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line) continue;
-    const event = parseLine(line, baseDate);
-    if (event) events.push(event);
-  }
-  return events;
+  return parseSchedule(text, baseDate).events;
 }
 
 /** "08:00" -> "8:00 AM". Returns the input unchanged if it is not HH:MM. */

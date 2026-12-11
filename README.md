@@ -15,7 +15,7 @@ Schedule Alarm turns school schedules and appointments into automatic alarms. Up
 ## Honest limits
 
 - The in-app alarm is a local notification, not the system Clock app. It does not appear in Clock.
-- Android: close to a real alarm with exact-alarm permission and DND bypass, but it can be delayed by battery optimization. Use "Add to Clock" on Android for a guaranteed Clock alarm.
+- Android: the alarm channel requests DND bypass, but the app does not request Do Not Disturb access and declares no exact-alarm permission. On Android 12+, alarms are best-effort and can be delayed by Doze or battery optimization. Use "Add to Clock" on Android for a guaranteed Clock alarm.
 - iPhone: weaker — iOS has no API to set Clock alarms, and notifications respect the silent switch. Do not rely on it as a sole wake-up on iPhone.
 - Alarms cannot ring when the phone is fully powered off.
 

@@ -1,12 +1,17 @@
-import { useState } from 'react';
-import { Alert, Pressable, ScrollView, Text, TextInput, View } from 'react-native';
+import { useEffect, useRef, useState, type ComponentRef } from 'react';
+import { Alert, BackHandler, KeyboardAvoidingView, Platform, Pressable, SafeAreaView, ScrollView, Text, TextInput, View } from 'react-native';
 import type { AlarmSetting, ScheduleEvent } from '../lib/types';
+import type { ScheduleOutcome } from '../lib/notifications';
+import { detailFormIsDirty, formFieldsFromEvent } from '../lib/detailForm';
 import { alarmLabel, RINGTONES } from '../lib/types';
-import { validateEventInput } from '../lib/validateEvent';
+import { MS_PER_MINUTE } from '../lib/constants';
+import { fieldErrors, type EventField } from '../lib/validateEvent';
+import { alarmTimeDisplay } from '../lib/alarmTimes';
 import { toLocalIsoDate } from '../lib/dates';
 import { formatDateLong, formatTime12h } from '../lib/parseSchedule';
 import { clockLinkFor, openClockLink } from '../lib/clockLink';
 import PrimaryButton from '../components/PrimaryButton';
+import SchedulingStatusBanner from '../components/SchedulingStatusBanner';
 import Toggle from '../components/Toggle';
 import { colors, radius, repeatLabel, shadow, spacing, subtractMinutes, WEEKDAYS_SHORT } from '../theme';
 
@@ -17,29 +22,134 @@ type Props = {
   onDelete: (event: ScheduleEvent) => void;
   onOpenSettings: (event: ScheduleEvent) => void;
   onToggleAlarm: (event: ScheduleEvent, alarm: AlarmSetting, next: boolean) => Promise<void>;
+  onToggleRepeat: (event: ScheduleEvent, next: boolean) => Promise<void>;
+  /** Latest scheduling outcome — Detail is the retry path, so the status shows here too (C5/S33). */
+  scheduleOutcome?: ScheduleOutcome | null;
 };
 
-export default function EventDetailScreen({ event, onBack, onUpdate, onDelete, onOpenSettings, onToggleAlarm }: Props) {
+export default function EventDetailScreen({ event, onBack, onUpdate, onDelete, onOpenSettings, onToggleAlarm, onToggleRepeat, scheduleOutcome }: Props) {
   const [editing, setEditing] = useState(false);
+  /** True while a Repeats reschedule is in flight — the toggle is disabled until it settles (W9). */
+  const [repeatBusy, setRepeatBusy] = useState(false);
+  /** True while a save is in flight — "Save changes" cannot double-fire (S15). */
+  const [saving, setSaving] = useState(false);
   const [title, setTitle] = useState(event.title);
   const [date, setDate] = useState(event.date);
   const [startTime, setStartTime] = useState(event.startTime);
   const [endTime, setEndTime] = useState(event.endTime);
   const [location, setLocation] = useState(event.location);
   const [repeatDays, setRepeatDays] = useState<number[]>(event.repeatWeekdays);
+  /** D13/W46: validation errors shown inline next to their fields. */
+  const [formErrors, setFormErrors] = useState<Partial<Record<EventField, string>>>({});
+  const titleRef = useRef<ComponentRef<typeof TextInput>>(null);
+  const dateRef = useRef<ComponentRef<typeof TextInput>>(null);
+  const startRef = useRef<ComponentRef<typeof TextInput>>(null);
+  const endRef = useRef<ComponentRef<typeof TextInput>>(null);
+  const locationRef = useRef<ComponentRef<typeof TextInput>>(null);
+
+  /** Clears one field's inline error as soon as the user retypes. */
+  const clearError = (field: EventField) =>
+    setFormErrors((prev) => {
+      if (!(field in prev)) return prev;
+      const next = { ...prev };
+      delete next[field];
+      return next;
+    });
+
+  /** D3/W7: the edit form follows the event prop — a Repeat toggle
+   * landing while this screen is open shows up in the day chips the
+   * next time Edit opens, instead of the form holding stale days.
+   * While the user is mid-edit the form is left alone, so an alarm
+   * toggle landing underneath never wipes typed edits. */
+  useEffect(() => {
+    if (editing) return;
+    const fields = formFieldsFromEvent(event);
+    setTitle(fields.title);
+    setDate(fields.date);
+    setStartTime(fields.startTime);
+    setEndTime(fields.endTime);
+    setLocation(fields.location);
+    setRepeatDays(fields.repeatDays);
+  }, [event, editing]);
+
+  /** D6/W36: Android Back prompts before an in-progress edit is lost.
+   * A clean screen returns false so App's handler navigates home. */
+  useEffect(() => {
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (
+        editing &&
+        detailFormIsDirty({ title, date, startTime, endTime, location, repeatDays }, event)
+      ) {
+        Alert.alert('Discard changes?', 'Your unsaved edits will be lost.', [
+          { text: 'Keep editing', style: 'cancel' },
+          { text: 'Discard', style: 'destructive', onPress: onBack },
+        ]);
+        return true;
+      }
+      return false;
+    });
+    return () => sub.remove();
+  }, [editing, title, date, startTime, endTime, location, repeatDays, event, onBack]);
 
   const firstAlarm = event.alarms.find((a) => a.enabled) ?? event.alarms[0];
   const ringtoneName =
     RINGTONES.find((r) => r.id === firstAlarm?.ringtoneId)?.name ?? 'Morning Bell';
 
+  /** Cancel discards every typed edit (W5): the form is re-derived
+   * from the current event props, so reopening Edit shows the
+   * original title, date, times, location, and repeat days. */
+  const cancelEdit = () => {
+    const fields = formFieldsFromEvent(event);
+    setTitle(fields.title);
+    setDate(fields.date);
+    setStartTime(fields.startTime);
+    setEndTime(fields.endTime);
+    setLocation(fields.location);
+    setRepeatDays(fields.repeatDays);
+    setEditing(false);
+  };
+
   const saveEdit = async () => {
-    const errors = validateEventInput({ title, date, startTime, endTime });
-    if (errors.length > 0) {
-      Alert.alert('Check the event', errors[0]);
+    if (saving) return;
+    // S26: the past-date check knows the stored date/time, so a
+    // title-only edit of a past event is allowed; the next-day flag is
+    // carried through, so editing a saved late-night event is not
+    // refused by its wrapping end time (Phase B residual).
+    // D13/W46: every error renders inline next to its field; the
+    // Alert survives only as a fallback for an unmappable error.
+    const errors = fieldErrors(
+      {
+        title,
+        date,
+        startTime,
+        endTime,
+        endTimeNextDay: event.endTimeNextDay,
+        // S37: the location and repeat days the form holds are validated
+        // too — a bad day or an over-long location must not save.
+        location,
+        repeatWeekdays: repeatDays,
+      },
+      {
+        original: {
+          date: event.date,
+          startTime: event.startTime,
+          endTime: event.endTime,
+          endTimeNextDay: event.endTimeNextDay,
+        },
+      },
+    );
+    if (Object.keys(errors).length > 0) {
+      setFormErrors(errors);
       return;
     }
-    const ok = await onUpdate({ ...event, title: title.trim(), date, startTime, endTime, location: location.trim(), repeatWeekdays: repeatDays });
-    if (ok) setEditing(false);
+    setFormErrors({});
+    setSaving(true);
+    try {
+      const ok = await onUpdate({ ...event, title: title.trim(), date, startTime, endTime, location: location.trim(), repeatWeekdays: repeatDays });
+      if (ok) setEditing(false);
+    } finally {
+      setSaving(false);
+    }
   };
 
   const confirmDelete = () => {
@@ -53,19 +163,25 @@ export default function EventDetailScreen({ event, onBack, onUpdate, onDelete, o
     setRepeatDays((prev) => (prev.includes(day) ? prev.filter((d) => d !== day) : [...prev, day].sort()));
 
   return (
-    <View style={{ flex: 1, backgroundColor: colors.bg }}>
-      <ScrollView contentContainerStyle={{ padding: spacing.lg, paddingBottom: 32 }}>
+    <SafeAreaView style={{ flex: 1, backgroundColor: colors.bg }}>
+      <KeyboardAvoidingView
+        style={{ flex: 1 }}
+        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+      >
+      <ScrollView contentContainerStyle={{ padding: spacing.lg, paddingBottom: 32 }} keyboardShouldPersistTaps="handled">
         <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
           <View style={{ flexDirection: 'row', alignItems: 'center' }}>
-            <Pressable onPress={onBack} hitSlop={12} style={{ paddingRight: 12 }}>
+            <Pressable onPress={onBack} hitSlop={12} style={{ paddingRight: 12 }} accessibilityLabel="Back" accessibilityRole="button">
               <Text style={{ fontSize: 20, fontWeight: '700', color: colors.ink }}>{'< '}</Text>
             </Pressable>
             <Text style={{ fontSize: 20, fontWeight: '700', color: colors.ink }}>Event</Text>
           </View>
-          <Pressable onPress={() => setEditing((e) => !e)} hitSlop={12}>
+          <Pressable onPress={() => (editing ? cancelEdit() : setEditing(true))} hitSlop={12}>
             <Text style={{ fontSize: 14, fontWeight: '600', color: colors.navy }}>{editing ? 'Cancel' : 'Edit'}</Text>
           </Pressable>
         </View>
+
+        <SchedulingStatusBanner outcome={scheduleOutcome ?? null} />
 
         {/* event card */}
         <View
@@ -82,23 +198,75 @@ export default function EventDetailScreen({ event, onBack, onUpdate, onDelete, o
           {editing ? (
             <>
               <Text style={label}>TITLE</Text>
-              <TextInput value={title} onChangeText={setTitle} style={field} />
+              <TextInput
+                ref={titleRef}
+                value={title}
+                onChangeText={(v) => { setTitle(v); clearError('title'); }}
+                accessibilityLabel="Event title"
+                returnKeyType="next"
+                onSubmitEditing={() => dateRef.current?.focus()}
+                style={[field, formErrors.title ? errorField : null]}
+              />
+              {formErrors.title ? <Text style={errorText}>{formErrors.title}</Text> : null}
               <View style={{ flexDirection: 'row', marginTop: 12 }}>
                 <View style={{ flex: 1, marginRight: 8 }}>
                   <Text style={label}>DATE</Text>
-                  <TextInput value={date} onChangeText={setDate} placeholder={toLocalIsoDate(new Date())} keyboardType="numbers-and-punctuation" style={field} />
+                  <TextInput
+                    ref={dateRef}
+                    value={date}
+                    onChangeText={(v) => { setDate(v); clearError('date'); }}
+                    accessibilityLabel="Event date"
+                    placeholder={toLocalIsoDate(new Date())}
+                    keyboardType="numbers-and-punctuation"
+                    returnKeyType="next"
+                    onSubmitEditing={() => startRef.current?.focus()}
+                    style={[field, formErrors.date ? errorField : null]}
+                  />
+                  {formErrors.date ? <Text style={errorText}>{formErrors.date}</Text> : null}
                 </View>
                 <View style={{ flex: 1, marginRight: 8 }}>
                   <Text style={label}>START</Text>
-                  <TextInput value={startTime} onChangeText={setStartTime} placeholder="08:00" keyboardType="numbers-and-punctuation" style={field} />
+                  <TextInput
+                    ref={startRef}
+                    value={startTime}
+                    onChangeText={(v) => { setStartTime(v); clearError('startTime'); }}
+                    accessibilityLabel="Start time"
+                    placeholder="08:00"
+                    keyboardType="numbers-and-punctuation"
+                    returnKeyType="next"
+                    onSubmitEditing={() => endRef.current?.focus()}
+                    style={[field, formErrors.startTime ? errorField : null]}
+                  />
+                  {formErrors.startTime ? <Text style={errorText}>{formErrors.startTime}</Text> : null}
                 </View>
                 <View style={{ flex: 1 }}>
                   <Text style={label}>END</Text>
-                  <TextInput value={endTime} onChangeText={setEndTime} placeholder="10:00" keyboardType="numbers-and-punctuation" style={field} />
+                  <TextInput
+                    ref={endRef}
+                    value={endTime}
+                    onChangeText={(v) => { setEndTime(v); clearError('endTime'); }}
+                    accessibilityLabel="End time"
+                    placeholder="10:00"
+                    keyboardType="numbers-and-punctuation"
+                    returnKeyType="next"
+                    onSubmitEditing={() => locationRef.current?.focus()}
+                    style={[field, formErrors.endTime ? errorField : null]}
+                  />
+                  {formErrors.endTime ? <Text style={errorText}>{formErrors.endTime}</Text> : null}
                 </View>
               </View>
               <Text style={[label, { marginTop: 12 }]}>LOCATION</Text>
-              <TextInput value={location} onChangeText={setLocation} placeholder="Room 204" style={field} />
+              <TextInput
+                ref={locationRef}
+                value={location}
+                onChangeText={(v) => { setLocation(v); clearError('location'); }}
+                accessibilityLabel="Location"
+                placeholder="Room 204"
+                returnKeyType="done"
+                onSubmitEditing={() => void saveEdit()}
+                style={[field, formErrors.location ? errorField : null]}
+              />
+              {formErrors.location ? <Text style={errorText}>{formErrors.location}</Text> : null}
             </>
           ) : (
             <>
@@ -136,7 +304,11 @@ export default function EventDetailScreen({ event, onBack, onUpdate, onDelete, o
             {!editing && (
               <Toggle
                 value={event.repeatWeekdays.length > 0}
-                onChange={(on) => onUpdate({ ...event, repeatWeekdays: on ? [1, 3] : [] })}
+                disabled={repeatBusy}
+                onChange={(on) => {
+                  setRepeatBusy(true);
+                  void onToggleRepeat(event, on).finally(() => setRepeatBusy(false));
+                }}
                 label="Repeat this event"
               />
             )}
@@ -171,11 +343,14 @@ export default function EventDetailScreen({ event, onBack, onUpdate, onDelete, o
               })}
             </View>
           )}
+          {editing && formErrors.repeatWeekdays ? (
+            <Text style={errorText}>{formErrors.repeatWeekdays}</Text>
+          ) : null}
         </View>
 
         {editing && (
           <View style={{ marginTop: 16 }}>
-            <PrimaryButton title="Save changes" onPress={saveEdit} />
+            <PrimaryButton title={saving ? 'Saving…' : 'Save changes'} onPress={saveEdit} disabled={saving} />
           </View>
         )}
 
@@ -184,7 +359,13 @@ export default function EventDetailScreen({ event, onBack, onUpdate, onDelete, o
           Alarms
         </Text>
         {event.alarms.map((alarm, i) => {
-          const alarmTime = subtractMinutes(event.startTime, alarm.offsetMinutes);
+          // S19: when the offset pushes the ring onto the previous day,
+          // the date is shown alongside the time.
+          const [sh, sm] = event.startTime.split(':').map(Number);
+          const [y, mo, d] = event.date.split('-').map(Number);
+          const ringDate = new Date(
+            new Date(y, mo - 1, d, sh, sm, 0, 0).getTime() - alarm.offsetMinutes * MS_PER_MINUTE,
+          );
           const clock = clockLinkFor(event, alarm);
           return (
             <View
@@ -202,7 +383,7 @@ export default function EventDetailScreen({ event, onBack, onUpdate, onDelete, o
               <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
                 <View style={{ flex: 1 }}>
                   <Text style={{ fontSize: 15, fontWeight: '600', color: colors.ink }}>
-                    Alarm {i + 1} — {formatTime12h(alarmTime)}
+                    Alarm {i + 1} — {alarmTimeDisplay(ringDate, event.date)}
                   </Text>
                   <Text style={{ fontSize: 13, color: colors.muted, marginTop: 2 }}>
                     {alarmLabel(alarm.offsetMinutes)}
@@ -271,15 +452,16 @@ export default function EventDetailScreen({ event, onBack, onUpdate, onDelete, o
             <PrimaryButton title="Delete" variant="dangerOutline" onPress={confirmDelete} />
           </View>
         </View>
-        <Text style={{ fontSize: 12, color: colors.muted, textAlign: 'center', marginTop: 16 }}>
+        <Text style={{ fontSize: 13, color: colors.muted, textAlign: 'center', marginTop: 16 }}>
           Changes update the alarm automatically.
         </Text>
       </ScrollView>
-    </View>
+      </KeyboardAvoidingView>
+    </SafeAreaView>
   );
 }
 
-const label = { fontSize: 12, fontWeight: '600', color: colors.muted } as const;
+const label = { fontSize: 13, fontWeight: '600', color: colors.muted } as const;
 
 const field = {
   backgroundColor: colors.bg,
@@ -292,3 +474,9 @@ const field = {
   color: colors.ink,
   marginTop: 4,
 } as const;
+
+/** Red border on a field whose inline error is showing (D13). */
+const errorField = { borderColor: colors.danger, borderWidth: 1 } as const;
+
+/** Inline field error text (D13). */
+const errorText = { fontSize: 13, color: colors.danger, marginTop: 4 } as const;

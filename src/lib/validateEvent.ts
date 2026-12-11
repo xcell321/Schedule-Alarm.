@@ -4,6 +4,7 @@
 // caller (see `validateStoredEvent`).
 
 import type { AlarmSetting, ScheduleEvent } from './types';
+import { RINGTONES } from './types';
 
 const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 const TIME_PATTERN = /^\d{2}:\d{2}$/;
@@ -12,6 +13,13 @@ const MAX_MINUTE = 59;
 const MIN_WEEKDAY = 0;
 const MAX_WEEKDAY = 6;
 const MINUTES_PER_HOUR = 60;
+/** Largest alarm offset: one day before the event start (S36). */
+export const MAX_OFFSET_MINUTES = 24 * MINUTES_PER_HOUR;
+/** Largest snooze: two hours (S36/S41). */
+export const MAX_SNOOZE_MINUTES = 120;
+/** Longest title / location the forms accept (S37). */
+const MAX_TITLE_LENGTH = 100;
+const MAX_LOCATION_LENGTH = 100;
 
 /** Strict `YYYY-MM-DD` and a real calendar date (no silent rollover). */
 export function isValidDateString(s: string): boolean {
@@ -42,14 +50,83 @@ function minutesOf(time: string): number {
   return hour * MINUTES_PER_HOUR + minute;
 }
 
-export function validateEventInput(input: {
-  title: string;
+/** The date/time fields of an event — the parts a title-only edit
+ * leaves untouched. */
+export interface EventDateTime {
   date: string;
   startTime: string;
   endTime: string;
-}): string[] {
+  endTimeNextDay?: boolean;
+}
+
+/** True when the date, start, end, and next-day flag are identical —
+ * i.e. the edit changes no date/time, only the title, location, or
+ * repeat days (S26: a title-only edit of a past event is allowed). */
+export function isDateTimeUnchanged(original: EventDateTime, updated: EventDateTime): boolean {
+  return (
+    original.date === updated.date &&
+    original.startTime === updated.startTime &&
+    original.endTime === updated.endTime &&
+    (original.endTimeNextDay ?? false) === (updated.endTimeNextDay ?? false)
+  );
+}
+
+export function validateEventInput(
+  input: {
+    title: string;
+    date: string;
+    startTime: string;
+    endTime: string;
+    /** True when `endTime` falls on the day after `date` (late-night wrap). */
+    endTimeNextDay?: boolean;
+    /** Optional when the caller has them: location, repeat days, and
+     * alarms are validated too (S37) — a form that holds them must not
+     * pass a broken one through to the save. */
+    location?: string;
+    repeatWeekdays?: number[];
+    alarms?: AlarmSetting[];
+  },
+  opts?: {
+    /** Reference time for the past-date check; defaults to now. */
+    now?: Date;
+    /** The stored date/time being edited. When the input's date/time
+     * match it, the past-date rule is skipped — a title-only edit of
+     * a past event must not be refused (S26). */
+    original?: EventDateTime;
+  },
+): string[] {
   const errors: string[] = [];
   if (input.title.trim() === '') errors.push('Title must not be blank.');
+  if (input.title.trim().length > MAX_TITLE_LENGTH) {
+    errors.push(`Title must be at most ${MAX_TITLE_LENGTH} characters.`);
+  }
+  if (input.location !== undefined && input.location.trim().length > MAX_LOCATION_LENGTH) {
+    errors.push(`Location must be at most ${MAX_LOCATION_LENGTH} characters.`);
+  }
+  if (input.repeatWeekdays !== undefined) {
+    const seen = new Set<number>();
+    for (const day of input.repeatWeekdays) {
+      if (
+        typeof day !== 'number' ||
+        !Number.isInteger(day) ||
+        day < MIN_WEEKDAY ||
+        day > MAX_WEEKDAY ||
+        seen.has(day)
+      ) {
+        errors.push('Repeat days must be whole days from Sunday (0) to Saturday (6), without repeats.');
+        break;
+      }
+      seen.add(day);
+    }
+  }
+  if (input.alarms !== undefined) {
+    for (const alarm of input.alarms) {
+      if (!isValidAlarm(alarm)) {
+        errors.push('Each alarm needs a valid offset, snooze, and ringtone.');
+        break;
+      }
+    }
+  }
   if (!isValidDateString(input.date)) {
     errors.push('Date must be a valid YYYY-MM-DD date.');
   }
@@ -57,10 +134,78 @@ export function validateEventInput(input: {
   if (!startValid) errors.push('Start time must be a valid HH:MM time.');
   const endValid = isValidTimeString(input.endTime);
   if (!endValid) errors.push('End time must be a valid HH:MM time.');
-  if (startValid && endValid && minutesOf(input.endTime) <= minutesOf(input.startTime)) {
-    errors.push('End time must be after start time.');
+  if (startValid && endValid) {
+    const endMinutes = minutesOf(input.endTime) + (input.endTimeNextDay ? 24 * MINUTES_PER_HOUR : 0);
+    if (endMinutes <= minutesOf(input.startTime)) {
+      errors.push('End time must be after start time.');
+    }
+  }
+  // S26: a past start is a field error, flagged before submit — not
+  // only a submit-time Alert. Skipped for an edit that leaves the
+  // date/time untouched (title-only edit of a past event).
+  if (isValidDateString(input.date) && startValid) {
+    const dateTimeUnchanged = opts?.original ? isDateTimeUnchanged(opts.original, input) : false;
+    if (!dateTimeUnchanged) {
+      const now = opts?.now ?? new Date();
+      const [year, month, day] = input.date.split('-').map(Number);
+      const [hour, minute] = input.startTime.split(':').map(Number);
+      const start = new Date(year, month - 1, day, hour, minute, 0, 0);
+      if (start.getTime() < now.getTime()) {
+        errors.push('This event already passed — pick a future date or time.');
+      }
+    }
   }
   return errors;
+}
+
+/** Which form field an error message belongs to (D13/W46). */
+export type EventField =
+  | 'title'
+  | 'date'
+  | 'startTime'
+  | 'endTime'
+  | 'location'
+  | 'repeatWeekdays'
+  | 'alarms';
+
+function fieldForError(message: string): EventField | null {
+  if (message.startsWith('Title')) return 'title';
+  if (message.startsWith('Date') || message.startsWith('This event already passed')) return 'date';
+  if (message.startsWith('Start time')) return 'startTime';
+  if (message.startsWith('End time')) return 'endTime';
+  if (message.startsWith('Location')) return 'location';
+  if (message.startsWith('Repeat days')) return 'repeatWeekdays';
+  if (message.startsWith('Each alarm')) return 'alarms';
+  return null;
+}
+
+/**
+ * All validation errors at once, grouped by field (D13/W46): a draft
+ * with two bad fields shows both errors inline, not one Alert and not
+ * submit-time only. First error per field wins.
+ */
+export function fieldErrors(
+  input: {
+    title: string;
+    date: string;
+    startTime: string;
+    endTime: string;
+    endTimeNextDay?: boolean;
+    location?: string;
+    repeatWeekdays?: number[];
+    alarms?: AlarmSetting[];
+  },
+  opts?: {
+    now?: Date;
+    original?: EventDateTime;
+  },
+): Partial<Record<EventField, string>> {
+  const grouped: Partial<Record<EventField, string>> = {};
+  for (const message of validateEventInput(input, opts)) {
+    const field = fieldForError(message);
+    if (field && !(field in grouped)) grouped[field] = message;
+  }
+  return grouped;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -75,16 +220,27 @@ function isFiniteNumber(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value);
 }
 
-/** True when the value matches the `AlarmSetting` type exactly. */
+/** True when the value matches the `AlarmSetting` type exactly — and
+ * its numbers are in range (R5-E4/S36): an offset is 0–1440 minutes
+ * (at most a day before the start, never negative or day-scale), a
+ * snooze is 0–120 minutes (0 disables it), and the ringtone must be a
+ * known `RINGTONES` id. Type-only checks used to let all three through. */
 function isValidAlarm(value: unknown): value is AlarmSetting {
   return (
     isRecord(value) &&
     isString(value.id) &&
     isFiniteNumber(value.offsetMinutes) &&
+    Number.isInteger(value.offsetMinutes) &&
+    value.offsetMinutes >= 0 &&
+    value.offsetMinutes <= MAX_OFFSET_MINUTES &&
     isString(value.label) &&
     typeof value.enabled === 'boolean' &&
     isString(value.ringtoneId) &&
-    isFiniteNumber(value.snoozeMinutes)
+    RINGTONES.some((tone) => tone.id === value.ringtoneId) &&
+    isFiniteNumber(value.snoozeMinutes) &&
+    Number.isInteger(value.snoozeMinutes) &&
+    value.snoozeMinutes >= 0 &&
+    value.snoozeMinutes <= MAX_SNOOZE_MINUTES
   );
 }
 
@@ -101,7 +257,9 @@ export function validateStoredEvent(raw: unknown): ScheduleEvent | null {
   if (!isString(raw.date) || !isValidDateString(raw.date)) return null;
   if (!isString(raw.startTime) || !isValidTimeString(raw.startTime)) return null;
   if (!isString(raw.endTime) || !isValidTimeString(raw.endTime)) return null;
-  if (minutesOf(raw.endTime) <= minutesOf(raw.startTime)) return null;
+  if (raw.endTimeNextDay !== undefined && typeof raw.endTimeNextDay !== 'boolean') return null;
+  const endMinutes = minutesOf(raw.endTime) + (raw.endTimeNextDay === true ? 24 * MINUTES_PER_HOUR : 0);
+  if (endMinutes <= minutesOf(raw.startTime)) return null;
   if (!isString(raw.location)) return null;
   if (
     !Array.isArray(raw.repeatWeekdays) ||
