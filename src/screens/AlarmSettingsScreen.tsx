@@ -14,6 +14,8 @@ type Props = {
 };
 
 const SNOOZE_STEPS = [5, 10, 15, 20];
+const MIN_CUSTOM_OFFSET_MINUTES = 1;
+const MAX_CUSTOM_OFFSET_MINUTES = 1440; // 24 h — beyond this the alarm would fall in the past
 
 export default function AlarmSettingsScreen({ event, onBack, onSave }: Props) {
   const [alarms, setAlarms] = useState<AlarmSetting[]>(event.alarms);
@@ -114,8 +116,8 @@ export default function AlarmSettingsScreen({ event, onBack, onSave }: Props) {
             disabled={!selected}
             onPress={() => {
               const mins = Number(customMinutes);
-              if (!mins || mins <= 0) {
-                Alert.alert('Custom time', 'Type how many minutes before, e.g. 45.');
+              if (!Number.isFinite(mins) || mins < MIN_CUSTOM_OFFSET_MINUTES || mins > MAX_CUSTOM_OFFSET_MINUTES) {
+                Alert.alert('Custom time', 'Type 1–1440 minutes.');
                 return;
               }
               if (selected) updateAlarm(selected.id, { offsetMinutes: mins });

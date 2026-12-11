@@ -2,6 +2,8 @@ import { useState } from 'react';
 import { Alert, Pressable, ScrollView, Text, TextInput, View } from 'react-native';
 import type { AlarmSetting, ScheduleEvent } from '../lib/types';
 import { alarmLabel, RINGTONES } from '../lib/types';
+import { validateEventInput } from '../lib/validateEvent';
+import { toLocalIsoDate } from '../lib/dates';
 import { formatDateLong, formatTime12h } from '../lib/parseSchedule';
 import { clockLinkFor, openClockLink } from '../lib/clockLink';
 import PrimaryButton from '../components/PrimaryButton';
@@ -31,8 +33,9 @@ export default function EventDetailScreen({ event, onBack, onUpdate, onDelete, o
     RINGTONES.find((r) => r.id === firstAlarm?.ringtoneId)?.name ?? 'Morning Bell';
 
   const saveEdit = () => {
-    if (!title.trim()) {
-      Alert.alert('Missing title', 'Give the event a title.');
+    const errors = validateEventInput({ title, date, startTime, endTime });
+    if (errors.length > 0) {
+      Alert.alert('Check the event', errors[0]);
       return;
     }
     onUpdate({ ...event, title: title.trim(), date, startTime, endTime, location: location.trim(), repeatWeekdays: repeatDays });
@@ -83,15 +86,15 @@ export default function EventDetailScreen({ event, onBack, onUpdate, onDelete, o
               <View style={{ flexDirection: 'row', marginTop: 12 }}>
                 <View style={{ flex: 1, marginRight: 8 }}>
                   <Text style={label}>DATE</Text>
-                  <TextInput value={date} onChangeText={setDate} placeholder="2026-12-11" style={field} />
+                  <TextInput value={date} onChangeText={setDate} placeholder={toLocalIsoDate(new Date())} keyboardType="numbers-and-punctuation" style={field} />
                 </View>
                 <View style={{ flex: 1, marginRight: 8 }}>
                   <Text style={label}>START</Text>
-                  <TextInput value={startTime} onChangeText={setStartTime} placeholder="08:00" style={field} />
+                  <TextInput value={startTime} onChangeText={setStartTime} placeholder="08:00" keyboardType="numbers-and-punctuation" style={field} />
                 </View>
                 <View style={{ flex: 1 }}>
                   <Text style={label}>END</Text>
-                  <TextInput value={endTime} onChangeText={setEndTime} placeholder="10:00" style={field} />
+                  <TextInput value={endTime} onChangeText={setEndTime} placeholder="10:00" keyboardType="numbers-and-punctuation" style={field} />
                 </View>
               </View>
               <Text style={[label, { marginTop: 12 }]}>LOCATION</Text>

@@ -4,13 +4,15 @@ import * as ImagePicker from 'expo-image-picker';
 import * as DocumentPicker from 'expo-document-picker';
 import type { ParsedEvent, ScheduleEvent } from '../lib/types';
 import { newAlarm, newEventId } from '../lib/types';
+import { validateEventInput } from '../lib/validateEvent';
+import { toLocalIsoDate } from '../lib/dates';
 import { parseScheduleText } from '../lib/parseSchedule';
 import PrimaryButton from '../components/PrimaryButton';
 import { colors, radius, shadow, spacing } from '../theme';
 
 type Props = {
   onBack: () => void;
-  onSave: (event: ScheduleEvent) => void;
+  onSave: (event: ScheduleEvent) => Promise<void>;
 };
 
 type Draft = {
@@ -36,6 +38,7 @@ export default function UploadScreen({ onBack, onSave }: Props) {
   const [drafts, setDrafts] = useState<Draft[]>([]);
   const [attached, setAttached] = useState<string | null>(null);
   const [parseFailed, setParseFailed] = useState(false);
+  const [savingIndex, setSavingIndex] = useState<number | null>(null);
 
   const pickImage = async (fromCamera: boolean) => {
     try {
@@ -103,25 +106,37 @@ export default function UploadScreen({ onBack, onSave }: Props) {
     );
   };
 
-  const saveDraft = (draft: Draft, index: number) => {
-    if (!draft.title.trim()) {
-      Alert.alert('Missing title', 'Give the event a title, like "IAS 301 — Lab".');
-      return;
-    }
-    const event: ScheduleEvent = {
-      id: newEventId(),
-      title: draft.title.trim(),
+  const saveDraft = async (draft: Draft, index: number) => {
+    const errors = validateEventInput({
+      title: draft.title,
       date: draft.date,
       startTime: draft.startTime,
       endTime: draft.endTime,
-      location: draft.location.trim(),
-      repeatWeekdays: draft.repeatWeekdays,
-      alarms: [newAlarm(120), newAlarm(30)],
-      sourceText: text.trim() || undefined,
-      createdAt: new Date().toISOString(),
-    };
-    setDrafts((prev) => prev.filter((_, i) => i !== index));
-    onSave(event);
+    });
+    if (errors.length > 0) {
+      Alert.alert('Check the event', errors[0]);
+      return;
+    }
+    if (savingIndex !== null) return;
+    setSavingIndex(index);
+    try {
+      const event: ScheduleEvent = {
+        id: newEventId(),
+        title: draft.title.trim(),
+        date: draft.date,
+        startTime: draft.startTime,
+        endTime: draft.endTime,
+        location: draft.location.trim(),
+        repeatWeekdays: draft.repeatWeekdays,
+        alarms: [newAlarm(120), newAlarm(30)],
+        sourceText: text.trim() || undefined,
+        createdAt: new Date().toISOString(),
+      };
+      await onSave(event);
+      setDrafts((prev) => prev.filter((_, i) => i !== index));
+    } finally {
+      setSavingIndex(null);
+    }
   };
 
   const updateDraft = (index: number, patch: Partial<Draft>) =>
@@ -257,8 +272,9 @@ export default function UploadScreen({ onBack, onSave }: Props) {
                     <TextInput
                       value={d.date}
                       onChangeText={(v) => updateDraft(i, { date: v })}
-                      placeholder="2026-12-11"
+                      placeholder={toLocalIsoDate(new Date())}
                       placeholderTextColor={colors.muted}
+                      keyboardType="numbers-and-punctuation"
                       style={field}
                     />
                   </View>
@@ -269,6 +285,7 @@ export default function UploadScreen({ onBack, onSave }: Props) {
                       onChangeText={(v) => updateDraft(i, { startTime: v })}
                       placeholder="08:00"
                       placeholderTextColor={colors.muted}
+                      keyboardType="numbers-and-punctuation"
                       style={field}
                     />
                   </View>
@@ -279,12 +296,17 @@ export default function UploadScreen({ onBack, onSave }: Props) {
                       onChangeText={(v) => updateDraft(i, { endTime: v })}
                       placeholder="10:00"
                       placeholderTextColor={colors.muted}
+                      keyboardType="numbers-and-punctuation"
                       style={field}
                     />
                   </View>
                 </View>
                 <View style={{ marginTop: 12 }}>
-                  <PrimaryButton title="Save this event" onPress={() => saveDraft(d, i)} />
+                  <PrimaryButton
+                    title={savingIndex === i ? 'Saving…' : 'Save this event'}
+                    onPress={() => void saveDraft(d, i)}
+                    disabled={savingIndex !== null}
+                  />
                 </View>
               </View>
             ))}
