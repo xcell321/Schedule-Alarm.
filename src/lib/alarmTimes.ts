@@ -94,3 +94,15 @@ export function computeAlarmTimes(
 
   return times.sort((a, b) => a.at.getTime() - b.at.getTime());
 }
+
+/**
+ * True exactly when the event has at least one enabled alarm AND
+ * nothing will ring inside the horizon — i.e. every enabled alarm's
+ * time is already past. A repeating event whose date is past but whose
+ * next occurrence is in the future is NOT past, and an event with all
+ * alarms disabled is NOT past (it is off, not late).
+ */
+export function isPastEvent(event: ScheduleEvent, now: Date = new Date()): boolean {
+  const hasEnabledAlarm = event.alarms.some((alarm) => alarm.enabled);
+  return hasEnabledAlarm && computeAlarmTimes(event, now).length === 0;
+}

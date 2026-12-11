@@ -3,6 +3,7 @@ import { ActivityIndicator, Alert, AppState, Pressable, Text, View } from 'react
 import { StatusBar } from 'expo-status-bar';
 import * as Notifications from 'expo-notifications';
 import type { AlarmSetting, ScheduleEvent } from './src/lib/types';
+import { withAlarmToggled } from './src/lib/types';
 import { addEvent, deleteEvent, loadEvents, saveEvents, updateEvent } from './src/lib/storage';
 import {
   cancelEventAlarms,
@@ -11,6 +12,7 @@ import {
   scheduleEventAlarms,
   type ScheduleOutcome,
 } from './src/lib/notifications';
+import { isPastEvent } from './src/lib/alarmTimes';
 import { seedEvents } from './src/data/seedEvents';
 import { colors } from './src/theme';
 import SplashScreen from './src/screens/SplashScreen';
@@ -44,6 +46,15 @@ export default function App() {
   useEffect(() => {
     eventsRef.current = events;
   }, [events]);
+
+  /** Serializes toggle invocations only (R3-W1): a fast double-tap must
+   * persist + reschedule in tap order, or two concurrent reschedules
+   * interleave into orphan ids. NOT `runExclusive` — nesting it inside
+   * `updateEvent` would deadlock (see storage.ts); this chain only
+   * orders toggle invocations, while `updateEvent`/cancel/schedule keep
+   * using their own queues internally. Each link absorbs the previous
+   * link's rejection so one failure never poisons later toggles. */
+  const toggleChainRef = useRef<Promise<void>>(Promise.resolve());
 
   // True while the last load failed, so a foreground re-sync never
   // reconciles with the empty list of a failed load and wipes the OS
@@ -115,7 +126,15 @@ export default function App() {
     void bootstrap();
     const subscription = AppState.addEventListener('change', (nextState) => {
       if (nextState === 'active' && !loadErrorRef.current) {
-        void reconcileAlarms(eventsRef.current);
+        void (async () => {
+          try {
+            const outcome = await reconcileAlarms(eventsRef.current);
+            setAlarmStatus(outcome.status);
+          } catch {
+            // reconcileAlarms reports failures as an outcome, never throws;
+            // this only guards against an unexpected throw.
+          }
+        })();
       }
     });
     return () => subscription.remove();
@@ -153,24 +172,36 @@ export default function App() {
     }
   };
 
-  const handleSaveNew = async (event: ScheduleEvent) => {
+  /** Saves a new event. Returns false when the save fails or the event
+   * already passed (nothing saved, the draft stays on Upload); true
+   * once saved — then always navigates to Detail, even when the alarm
+   * is not set, so Detail (toggle + reconcile) is the retry path
+   * (R3-W16). */
+  const handleSaveNew = async (event: ScheduleEvent): Promise<boolean> => {
+    if (isPastEvent(event)) {
+      Alert.alert('This event already passed — pick a future date or time.');
+      return false;
+    }
     const saved = await addEvent(event);
     if (!saved) {
       Alert.alert("Couldn't save", "Couldn't save — try again.");
-      return;
+      return false;
     }
     setEvents((prev) => [...prev, event]);
     const outcome = await reschedule(event);
     reportSchedulingOutcome(outcome);
-    if (outcome.status !== 'ok') {
-      // Stay on the Upload screen so the user can retry (B3).
-      return;
-    }
     setScreen({ name: 'detail', eventId: event.id });
+    return true;
   };
 
-  /** Returns true when the event was saved; false leaves the UI unchanged. */
+  /** Returns true when the event was saved; false leaves the UI unchanged.
+   * A past event is refused (nothing saved) — move its date/time to the
+   * future first, or delete it. */
   const handleUpdate = async (event: ScheduleEvent): Promise<boolean> => {
+    if (isPastEvent(event)) {
+      Alert.alert('This event already passed — pick a future date or time.');
+      return false;
+    }
     const saved = await updateEvent(event.id, event);
     if (!saved) {
       Alert.alert("Couldn't save", "Couldn't save — try again.");
@@ -196,18 +227,26 @@ export default function App() {
     setScreen({ name: 'home' });
   };
 
-  const handleToggleAlarm = async (event: ScheduleEvent, alarm: AlarmSetting) => {
-    const updated: ScheduleEvent = {
-      ...event,
-      alarms: event.alarms.map((a) => (a.id === alarm.id ? { ...a, enabled: !a.enabled } : a)),
-    };
-    const saved = await updateEvent(updated.id, updated);
-    if (!saved) {
-      Alert.alert("Couldn't save", "Couldn't save — try again.");
-      return;
-    }
+  /** Toggles one alarm to exactly the `next` value the Toggle computed
+   * from its rendered state — never a re-derived flip from a possibly
+   * stale closure, so ON→OFF→ON ends ON. The UI updates optimistically
+   * (synchronously, before the first await) so a second tap reads fresh
+   * rendered state; persist + reschedule then run in tap order on the
+   * toggle chain. On persist failure the event rolls back to its
+   * pre-toggle snapshot. */
+  const handleToggleAlarm = async (event: ScheduleEvent, alarm: AlarmSetting, next: boolean) => {
+    const updated = withAlarmToggled(event, alarm.id, next);
     setEvents((prev) => prev.map((e) => (e.id === event.id ? updated : e)));
-    reportSchedulingOutcome(await reschedule(updated));
+    toggleChainRef.current = toggleChainRef.current.catch(() => undefined).then(async () => {
+      const saved = await updateEvent(updated.id, updated);
+      if (!saved) {
+        setEvents((prev) => prev.map((e) => (e.id === event.id ? event : e)));
+        Alert.alert("Couldn't save", "Couldn't save — try again.");
+        return;
+      }
+      reportSchedulingOutcome(await reschedule(updated));
+    });
+    await toggleChainRef.current.catch(() => undefined);
   };
 
   const currentEvent =

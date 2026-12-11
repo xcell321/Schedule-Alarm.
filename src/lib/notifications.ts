@@ -57,12 +57,44 @@ function getNativeModules(): Promise<NativeModules> {
   return nativeModules;
 }
 
+/**
+ * Pure validator for a stored notification id-map: returns only entries
+ * whose key is a string and whose value is an array of non-empty
+ * strings; everything else is dropped. A corrupt value (e.g. a number
+ * where an id array belongs) used to reach the cancel loops, where
+ * `for (const id of ids)` threw outside the per-id try/catch and made
+ * reconcile fail while the stale map was never cleared.
+ */
+export function sanitizeIdMap(parsed: unknown): EventNotificationIds {
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return {};
+  const clean: EventNotificationIds = {};
+  for (const [key, value] of Object.entries(parsed)) {
+    if (!Array.isArray(value)) continue;
+    const ids = value.filter((id): id is string => typeof id === 'string' && id !== '');
+    clean[key] = ids;
+  }
+  return clean;
+}
+
 async function readIdMap(): Promise<EventNotificationIds> {
   try {
     const raw = await AsyncStorage.getItem(NOTIFICATION_IDS_KEY);
     if (!raw) return {};
-    const parsed: unknown = JSON.parse(raw);
-    return typeof parsed === 'object' && parsed !== null ? (parsed as EventNotificationIds) : {};
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      // Unparseable stored JSON: repair by clearing the map.
+      await writeIdMap({});
+      return {};
+    }
+    const clean = sanitizeIdMap(parsed);
+    if (JSON.stringify(clean) !== JSON.stringify(parsed)) {
+      // Sanitizing dropped something: write the repaired map back so
+      // the corrupt entries are gone for good. Best-effort, never throws.
+      await writeIdMap(clean);
+    }
+    return clean;
   } catch {
     return {};
   }
@@ -146,9 +178,11 @@ export type ScheduleOutcome = {
 /**
  * Pure outcome rule, the tested seam: an error is always 'failed' (and
  * nothing may be relied on as scheduled); without an error, a missing
- * permission is 'denied' (also nothing scheduled); otherwise 'ok' with
- * the counts as measured. `skippedPast` passes through in every case —
- * a past alarm is skipped whether permission was granted or not.
+ * permission is 'denied' (also nothing scheduled); granted with nothing
+ * scheduled but alarms skipped-past is 'failed' too — the event saved
+ * but nothing can ring; otherwise 'ok' with the counts as measured.
+ * `skippedPast` passes through in every case — a past alarm is skipped
+ * whether permission was granted or not.
  */
 export function summariseScheduling(args: {
   granted: boolean;
@@ -162,7 +196,27 @@ export function summariseScheduling(args: {
   if (!args.granted) {
     return { status: 'denied', scheduled: 0, skippedPast: args.skippedPast };
   }
+  if (args.scheduled === 0 && args.skippedPast > 0) {
+    return { status: 'failed', scheduled: 0, skippedPast: args.skippedPast };
+  }
   return { status: 'ok', scheduled: args.scheduled, skippedPast: args.skippedPast };
+}
+
+/**
+ * Pure outcome rule for a reconcile that failed mid-loop: the ids
+ * created before the throw WERE recorded (the partial map was written
+ * back), so the count is trustworthy and must be reported, not zeroed.
+ * This differs from `summariseScheduling`'s error branch on purpose:
+ * that branch forces `scheduled: 0` because nothing may be relied on —
+ * here the recorded ids can be cancelled later, so the caller reports
+ * how many actually exist. `skippedPast` passes through unchanged.
+ */
+export function summarisePartialFailure(args: {
+  granted: boolean;
+  scheduled: number;
+  skippedPast: number;
+}): ScheduleOutcome {
+  return { status: 'failed', scheduled: args.scheduled, skippedPast: args.skippedPast };
 }
 
 /** Pure reconcile plan: how many alarms the forward window wants, how
@@ -307,6 +361,7 @@ export async function reconcileAlarms(events: ScheduleEvent[]): Promise<Schedule
     }
     await ensureAlarmChannel(native);
     let scheduled = 0;
+    let partialFailed = false;
     await runExclusive(async () => {
       const staleMap = await readIdMap();
       for (const ids of Object.values(staleMap)) {
@@ -319,19 +374,33 @@ export async function reconcileAlarms(events: ScheduleEvent[]): Promise<Schedule
         }
       }
       const freshMap: EventNotificationIds = {};
-      for (const event of events) {
-        const ids: string[] = [];
-        for (const { alarm, at } of computeAlarmTimes(event)) {
-          ids.push(await scheduleOneAlarm(native, event, alarm, at));
+      try {
+        for (const event of events) {
+          const ids: string[] = [];
+          for (const { alarm, at } of computeAlarmTimes(event)) {
+            ids.push(await scheduleOneAlarm(native, event, alarm, at));
+          }
+          freshMap[event.id] = ids;
+          scheduled += ids.length;
         }
-        freshMap[event.id] = ids;
-        scheduled += ids.length;
-      }
-      const mapOk = await writeIdMap(freshMap);
-      if (!mapOk) {
-        throw new Error('Failed to record scheduled notification ids');
+        const mapOk = await writeIdMap(freshMap);
+        if (!mapOk) {
+          throw new Error('Failed to record scheduled notification ids');
+        }
+      } catch {
+        // A throw mid-loop leaves OS notifications with no record unless
+        // the partial map is written back now: events completed before
+        // the throw keep their ids, so a later cancel or reconcile can
+        // remove them instead of leaving orphaned alarms ringing.
+        // Best-effort, inside the same queue block — never rethrows,
+        // and never a nested runExclusive.
+        await writeIdMap(freshMap);
+        partialFailed = true;
       }
     });
+    if (partialFailed) {
+      return summarisePartialFailure({ granted, scheduled, skippedPast: plan.skippedPast });
+    }
     return summariseScheduling({ granted, scheduled, skippedPast: plan.skippedPast });
   } catch (error) {
     return summariseScheduling({ granted, scheduled: 0, skippedPast: plan.skippedPast, error });

@@ -70,6 +70,22 @@ export function newAlarm(offsetMinutes: number): AlarmSetting {
   };
 }
 
+/** Returns a new event with the given alarm's `enabled` set to exactly
+ * `next` — the value the Toggle itself computed from its rendered state.
+ * Other alarms are untouched, and an unknown `alarmId` returns the event
+ * unchanged. Threading `next` (instead of re-deriving `!enabled` from a
+ * possibly stale closure) is what makes a fast double-tap compose:
+ * OFF then ON lands ON. */
+export function withAlarmToggled(event: ScheduleEvent, alarmId: string, next: boolean): ScheduleEvent {
+  if (!event.alarms.some((a) => a.id === alarmId)) {
+    return event;
+  }
+  return {
+    ...event,
+    alarms: event.alarms.map((a) => (a.id === alarmId ? { ...a, enabled: next } : a)),
+  };
+}
+
 /** "2 hours before", "30 minutes before", "1.5 hours before". */
 export function alarmLabel(offsetMinutes: number): string {
   if (offsetMinutes < 60) {

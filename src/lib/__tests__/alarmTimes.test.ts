@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { computeAlarmTimes, occursOn } from '../alarmTimes';
+import { computeAlarmTimes, isPastEvent, occursOn } from '../alarmTimes';
+import { addDaysIso, toLocalIsoDate } from '../dates';
 import { alarmLabel, newAlarm } from '../types';
 import type { ScheduleEvent } from '../types';
 
@@ -118,4 +119,48 @@ test('default horizon is 28 days; an explicit horizon bounds the expansion', () 
   assert.equal(full.length, 8);
   const week = computeAlarmTimes(makeRepeatingEvent(), now, 7);
   assert.equal(week.length, 2); // Dec 14 and Dec 16 only
+});
+
+// --- R3-W15: isPastEvent ---
+
+// Pinned "now" for the isPastEvent tests: noon, so a morning start time
+// today is already past and an afternoon start time is still ahead.
+// Every event date below is computed from this `now`, never a fixed date.
+const pastNow = new Date(2026, 11, 11, 12, 0);
+const pastTodayIso = toLocalIsoDate(pastNow);
+
+test('isPastEvent: one-off event yesterday is past', () => {
+  const event = makeEvent({ date: addDaysIso(pastTodayIso, -1) });
+  assert.equal(isPastEvent(event, pastNow), true);
+});
+
+test('isPastEvent: one-off event today with a start time already passed is past', () => {
+  const event = makeEvent({ date: pastTodayIso, startTime: '08:00', endTime: '09:00' });
+  assert.equal(isPastEvent(event, pastNow), true);
+});
+
+test('isPastEvent: one-off event tomorrow is not past', () => {
+  const event = makeEvent({ date: addDaysIso(pastTodayIso, 1) });
+  assert.equal(isPastEvent(event, pastNow), false);
+});
+
+test('isPastEvent: one-off event today with a future start time is not past', () => {
+  const event = makeEvent({ date: pastTodayIso, startTime: '15:00', endTime: '16:00' });
+  assert.equal(isPastEvent(event, pastNow), false);
+});
+
+test('isPastEvent: repeating event dated in the past whose next repeat weekday is in the future is not past', () => {
+  const tomorrow = new Date(pastNow.getFullYear(), pastNow.getMonth(), pastNow.getDate() + 1);
+  const event = makeEvent({
+    date: addDaysIso(pastTodayIso, -10),
+    repeatWeekdays: [tomorrow.getDay()],
+  });
+  assert.equal(isPastEvent(event, pastNow), false);
+});
+
+test('isPastEvent: event with all alarms disabled is not past (off, not late)', () => {
+  const disabled = newAlarm(120);
+  disabled.enabled = false;
+  const event = makeEvent({ date: addDaysIso(pastTodayIso, -1), alarms: [disabled] });
+  assert.equal(isPastEvent(event, pastNow), false);
 });
