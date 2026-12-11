@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { planReconciliation, sanitizeIdMap, summarisePartialFailure, summariseScheduling } from '../notifications';
+import { findOrphanIds, planReconciliation, sanitizeIdMap, summarisePartialFailure, summariseScheduling, unrecordedPartialCount, withPartialEventIds } from '../notifications';
+import { addDaysIso, toLocalIsoDate } from '../dates';
 import { newAlarm } from '../types';
 import type { ScheduleEvent } from '../types';
 
@@ -68,6 +69,20 @@ test('summariseScheduling granted with 0 scheduled and 0 skipped-past is ok', ()
   assert.deepEqual(outcome, { status: 'ok', scheduled: 0, skippedPast: 0 });
 });
 
+// R4-W3: granted with nothing scheduled, nothing skipped-past, but 1
+// wholly past event is failed — nothing can ring, so 'ok' would lie.
+test('summariseScheduling granted with 0 scheduled, 0 skipped-past and 1 pastEvent is failed', () => {
+  const outcome = summariseScheduling({ granted: true, scheduled: 0, skippedPast: 0, pastEvents: 1 });
+  assert.deepEqual(outcome, { status: 'failed', scheduled: 0, skippedPast: 0 });
+});
+
+// R4-W3: granted with nothing scheduled, nothing skipped-past and 0
+// past events stays ok — the all-alarms-disabled case is not a failure.
+test('summariseScheduling granted with 0 scheduled, 0 skipped-past and 0 pastEvents is ok', () => {
+  const outcome = summariseScheduling({ granted: true, scheduled: 0, skippedPast: 0, pastEvents: 0 });
+  assert.deepEqual(outcome, { status: 'ok', scheduled: 0, skippedPast: 0 });
+});
+
 // R3-W15: granted with 1 scheduled and 1 skipped-past is ok — at least
 // one alarm will ring.
 test('summariseScheduling granted with 1 scheduled and 1 skipped-past is ok', () => {
@@ -96,7 +111,7 @@ test('summariseScheduling granted with an exception and 2 scheduled is failed wi
 test('planReconciliation counts a future alarm as wanted and scheduled', () => {
   const now = new Date(2026, 11, 11, 5, 0);
   const plan = planReconciliation([makeEvent()], now);
-  assert.deepEqual(plan, { wanted: 1, scheduled: 1, skippedPast: 0 });
+  assert.deepEqual(plan, { wanted: 1, scheduled: 1, skippedPast: 0, pastEvents: 0 });
 });
 
 // B2/B3 (pure reconcile-plan): the same alarm after its time is wanted
@@ -104,7 +119,29 @@ test('planReconciliation counts a future alarm as wanted and scheduled', () => {
 test('planReconciliation counts a past alarm as skipped-past, not scheduled', () => {
   const now = new Date(2026, 11, 11, 7, 0);
   const plan = planReconciliation([makeEvent()], now);
-  assert.deepEqual(plan, { wanted: 1, scheduled: 0, skippedPast: 1 });
+  assert.deepEqual(plan, { wanted: 1, scheduled: 0, skippedPast: 1, pastEvents: 0 });
+});
+
+// R4-W3: a wholly past one-off event counts as 1 pastEvent — the plan
+// must say so, so reconcile can report 'failed' instead of silent 'ok'.
+test('planReconciliation counts a wholly past one-off event as pastEvents 1', () => {
+  const now = new Date(2026, 11, 11, 7, 0);
+  const plan = planReconciliation(
+    [makeEvent({ date: addDaysIso(toLocalIsoDate(now), -1) })],
+    now,
+  );
+  assert.deepEqual(plan, { wanted: 0, scheduled: 0, skippedPast: 0, pastEvents: 1 });
+});
+
+// R4-W3: an event with all alarms disabled is off, not past — it counts
+// 0 pastEvents even when its date is past.
+test('planReconciliation counts 0 pastEvents for an event with all alarms disabled', () => {
+  const now = new Date(2026, 11, 11, 7, 0);
+  const plan = planReconciliation(
+    [makeEvent({ date: addDaysIso(toLocalIsoDate(now), -1), alarms: [] })],
+    now,
+  );
+  assert.deepEqual(plan, { wanted: 0, scheduled: 0, skippedPast: 0, pastEvents: 0 });
 });
 
 // The plan covers the forward window only: a wholly past one-off event
@@ -112,7 +149,7 @@ test('planReconciliation counts a past alarm as skipped-past, not scheduled', ()
 test('planReconciliation wants nothing from a wholly past one-off event', () => {
   const now = new Date(2026, 11, 11, 7, 0);
   const plan = planReconciliation([makeEvent({ date: '2026-12-10' })], now);
-  assert.deepEqual(plan, { wanted: 0, scheduled: 0, skippedPast: 0 });
+  assert.deepEqual(plan, { wanted: 0, scheduled: 0, skippedPast: 0, pastEvents: 1 });
 });
 
 // B1/B2 (pure reconcile-plan): a repeating event expands into the whole
@@ -123,7 +160,7 @@ test('planReconciliation expands a repeating event across the window', () => {
     [makeEvent({ date: '2026-12-11', repeatWeekdays: [1, 3] })],
     now,
   );
-  assert.deepEqual(plan, { wanted: 8, scheduled: 8, skippedPast: 0 });
+  assert.deepEqual(plan, { wanted: 8, scheduled: 8, skippedPast: 0, pastEvents: 0 });
 });
 
 // R3-W5: a partial failure reports the ids actually recorded, not zero:
@@ -179,4 +216,58 @@ test('sanitizeIdMap returns {} for null', () => {
 // R3-W13: a non-record (a string) sanitizes to {}.
 test('sanitizeIdMap returns {} for a non-record', () => {
   assert.deepEqual(sanitizeIdMap('not a map'), {});
+});
+
+// R4-W1: the in-flight event's partial ids are merged into the map — a
+// throw on the 2nd alarm of an event must not lose the 1st id.
+test('withPartialEventIds includes the in-flight event\'s partial ids', () => {
+  assert.deepEqual(withPartialEventIds({ done: ['a'] }, 'mid', ['b', 'c']), {
+    done: ['a'],
+    mid: ['b', 'c'],
+  });
+});
+
+// R4-W1: with no partial ids there is nothing to record, so the map is
+// left unchanged.
+test('withPartialEventIds leaves the map unchanged for empty ids', () => {
+  assert.deepEqual(withPartialEventIds({ done: ['a'] }, 'mid', []), { done: ['a'] });
+});
+
+// R4-W1 catch: a mid-event throw leaves the in-flight event out of the
+// fresh map, so its partial ids were never counted — add them once.
+test('unrecordedPartialCount counts the in-flight ids when the event is not yet in the map', () => {
+  assert.equal(unrecordedPartialCount({ done: ['a'] }, 'mid', ['b', 'c']), 2);
+});
+
+// R4-W1 catch: a throw at the final writeIdMap (or the !mapOk throw)
+// happens AFTER the loop already counted every event's ids — the last
+// event's ids must NOT be counted a second time.
+test('unrecordedPartialCount counts 0 when the in-flight event is already in the map', () => {
+  assert.equal(unrecordedPartialCount({ done: ['a'], mid: ['b', 'c'] }, 'mid', ['b', 'c']), 0);
+});
+
+// R4-W1 catch: no in-flight event means nothing to add.
+test('unrecordedPartialCount counts 0 with no in-flight event', () => {
+  assert.equal(unrecordedPartialCount({ done: ['a'] }, null, ['b', 'c']), 0);
+});
+
+// R4-W1 catch: empty in-flight ids add nothing, even mid-event.
+test('unrecordedPartialCount counts 0 for empty in-flight ids', () => {
+  assert.equal(unrecordedPartialCount({ done: ['a'] }, 'mid', []), 0);
+});
+
+// R4-W5: an OS id with no record in the map is an orphan — it must be
+// cancelled by reconcile, not re-adopted.
+test('findOrphanIds returns OS ids missing from the map', () => {
+  assert.deepEqual(findOrphanIds(['a', 'x', 'b'], { ev: ['a', 'b'] }), ['x']);
+});
+
+// R4-W5: every OS id known to the map is legitimate — nothing to heal.
+test('findOrphanIds returns [] when every OS id is known', () => {
+  assert.deepEqual(findOrphanIds(['a'], { ev: ['a'] }), []);
+});
+
+// R4-W5: with an empty map every OS id is an orphan.
+test('findOrphanIds returns every OS id when the map is empty', () => {
+  assert.deepEqual(findOrphanIds(['a', 'b'], {}), ['a', 'b']);
 });
