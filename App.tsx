@@ -236,6 +236,10 @@ export default function App() {
    * pre-toggle snapshot. */
   const handleToggleAlarm = async (event: ScheduleEvent, alarm: AlarmSetting, next: boolean) => {
     const updated = withAlarmToggled(event, alarm.id, next);
+    if (next === true && isPastEvent(updated)) {
+      Alert.alert('This event already passed — pick a future date or time.');
+      return;
+    }
     setEvents((prev) => prev.map((e) => (e.id === event.id ? updated : e)));
     toggleChainRef.current = toggleChainRef.current.catch(() => undefined).then(async () => {
       const saved = await updateEvent(updated.id, updated);

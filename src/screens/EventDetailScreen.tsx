@@ -13,7 +13,7 @@ import { colors, radius, repeatLabel, shadow, spacing, subtractMinutes, WEEKDAYS
 type Props = {
   event: ScheduleEvent;
   onBack: () => void;
-  onUpdate: (event: ScheduleEvent) => void;
+  onUpdate: (event: ScheduleEvent) => Promise<boolean>;
   onDelete: (event: ScheduleEvent) => void;
   onOpenSettings: (event: ScheduleEvent) => void;
   onToggleAlarm: (event: ScheduleEvent, alarm: AlarmSetting, next: boolean) => Promise<void>;
@@ -32,14 +32,14 @@ export default function EventDetailScreen({ event, onBack, onUpdate, onDelete, o
   const ringtoneName =
     RINGTONES.find((r) => r.id === firstAlarm?.ringtoneId)?.name ?? 'Morning Bell';
 
-  const saveEdit = () => {
+  const saveEdit = async () => {
     const errors = validateEventInput({ title, date, startTime, endTime });
     if (errors.length > 0) {
       Alert.alert('Check the event', errors[0]);
       return;
     }
-    onUpdate({ ...event, title: title.trim(), date, startTime, endTime, location: location.trim(), repeatWeekdays: repeatDays });
-    setEditing(false);
+    const ok = await onUpdate({ ...event, title: title.trim(), date, startTime, endTime, location: location.trim(), repeatWeekdays: repeatDays });
+    if (ok) setEditing(false);
   };
 
   const confirmDelete = () => {
