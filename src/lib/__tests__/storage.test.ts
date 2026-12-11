@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { addEvent, loadEvents, parseStoredEvents } from '../storage';
+import { addEvent, deleteEvent, EVENTS_KEY, loadEvents, parseStoredEvents, updateEvent } from '../storage';
 import type { ScheduleEvent } from '../types';
 
 function makeEvent(id: string, title: string): ScheduleEvent {
@@ -115,4 +115,142 @@ test('concurrent addEvent calls both persist (no lost write)', async (t) => {
     loaded.events.map((e) => e.id).sort(),
     ['a', 'b'],
   );
+});
+
+// R2-B1: a failing read must never be treated as an empty store — the
+// mutator must refuse and write nothing, or a transient read failure
+// overwrites the whole schedule with [newEvent] only.
+test('addEvent returns false and never writes when the read throws (R2-B1)', async (t) => {
+  const origGetItem = AsyncStorage.getItem;
+  const origSetItem = AsyncStorage.setItem;
+  let setItemCalled = false;
+  AsyncStorage.getItem = async () => {
+    throw new Error('read failed');
+  };
+  AsyncStorage.setItem = async () => {
+    setItemCalled = true;
+  };
+  t.after(() => {
+    AsyncStorage.getItem = origGetItem;
+    AsyncStorage.setItem = origSetItem;
+  });
+
+  assert.equal(await addEvent(makeEvent('e1', 'First')), false);
+  assert.equal(setItemCalled, false);
+});
+
+test('deleteEvent returns false and never writes when the read throws (R2-B1)', async (t) => {
+  const origGetItem = AsyncStorage.getItem;
+  const origSetItem = AsyncStorage.setItem;
+  let setItemCalled = false;
+  AsyncStorage.getItem = async () => {
+    throw new Error('read failed');
+  };
+  AsyncStorage.setItem = async () => {
+    setItemCalled = true;
+  };
+  t.after(() => {
+    AsyncStorage.getItem = origGetItem;
+    AsyncStorage.setItem = origSetItem;
+  });
+
+  assert.equal(await deleteEvent('e1'), false);
+  assert.equal(setItemCalled, false);
+});
+
+test('addEvent returns false and never writes when the payload is corrupt (R2-B1)', async (t) => {
+  const origGetItem = AsyncStorage.getItem;
+  const origSetItem = AsyncStorage.setItem;
+  let setItemCalled = false;
+  AsyncStorage.getItem = async () => 'not json';
+  AsyncStorage.setItem = async () => {
+    setItemCalled = true;
+  };
+  t.after(() => {
+    AsyncStorage.getItem = origGetItem;
+    AsyncStorage.setItem = origSetItem;
+  });
+
+  assert.equal(await addEvent(makeEvent('e1', 'First')), false);
+  assert.equal(setItemCalled, false);
+});
+
+test('deleteEvent returns false and never writes when the payload is corrupt (R2-B1)', async (t) => {
+  const origGetItem = AsyncStorage.getItem;
+  const origSetItem = AsyncStorage.setItem;
+  let setItemCalled = false;
+  AsyncStorage.getItem = async () => 'not json';
+  AsyncStorage.setItem = async () => {
+    setItemCalled = true;
+  };
+  t.after(() => {
+    AsyncStorage.getItem = origGetItem;
+    AsyncStorage.setItem = origSetItem;
+  });
+
+  assert.equal(await deleteEvent('e1'), false);
+  assert.equal(setItemCalled, false);
+});
+
+// R2-B1: updateEvent is safe by accident — findIndex on [] is -1, so it
+// returns false without writing. This pins that behaviour; if it ever
+// fails, the plan's "do not touch updateEvent" decision must be revisited.
+test('updateEvent returns false and never writes when the read throws (R2-B1)', async (t) => {
+  const origGetItem = AsyncStorage.getItem;
+  const origSetItem = AsyncStorage.setItem;
+  let setItemCalled = false;
+  AsyncStorage.getItem = async () => {
+    throw new Error('read failed');
+  };
+  AsyncStorage.setItem = async () => {
+    setItemCalled = true;
+  };
+  t.after(() => {
+    AsyncStorage.getItem = origGetItem;
+    AsyncStorage.setItem = origSetItem;
+  });
+
+  assert.equal(await updateEvent('e1', { title: 'Changed' }), false);
+  assert.equal(setItemCalled, false);
+});
+
+// R2-B1: a write failure after a good load must still report false and
+// leave the stored bytes untouched (writeEvents already does this —
+// this pins it so the gate cannot break it).
+test('addEvent returns false and stored bytes are unchanged when the write throws', async (t) => {
+  const store = new Map<string, string>();
+  const seeded = JSON.stringify([makeEvent('e1', 'First'), makeEvent('e2', 'Second')]);
+  store.set(EVENTS_KEY, seeded);
+  const origGetItem = AsyncStorage.getItem;
+  const origSetItem = AsyncStorage.setItem;
+  AsyncStorage.getItem = async (key: string) => store.get(key) ?? null;
+  AsyncStorage.setItem = async () => {
+    throw new Error('write failed');
+  };
+  t.after(() => {
+    AsyncStorage.getItem = origGetItem;
+    AsyncStorage.setItem = origSetItem;
+  });
+
+  assert.equal(await addEvent(makeEvent('e3', 'Third')), false);
+  assert.equal(store.get(EVENTS_KEY), seeded);
+});
+
+// R2-B1: the gate must not refuse a genuinely empty store — getItem
+// returning null (status 'empty') must still let the first save succeed.
+test('addEvent succeeds on an empty store', async (t) => {
+  const origGetItem = AsyncStorage.getItem;
+  const origSetItem = AsyncStorage.setItem;
+  let captured: string | undefined;
+  AsyncStorage.getItem = async () => null;
+  AsyncStorage.setItem = async (_key: string, value: string) => {
+    captured = value;
+  };
+  t.after(() => {
+    AsyncStorage.getItem = origGetItem;
+    AsyncStorage.setItem = origSetItem;
+  });
+
+  assert.equal(await addEvent(makeEvent('e1', 'First')), true);
+  assert.deepEqual(JSON.parse(captured as string), [makeEvent('e1', 'First')]);
 });

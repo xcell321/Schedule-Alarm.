@@ -108,7 +108,9 @@ async function writeEvents(events: ScheduleEvent[]): Promise<boolean> {
 
 export async function addEvent(event: ScheduleEvent): Promise<boolean> {
   return runExclusive(async () => {
-    const events = (await loadEvents()).events;
+    const result = await loadEvents();
+    if (result.status !== 'ok' && result.status !== 'empty') return false;
+    const events = result.events;
     events.push(event);
     return writeEvents(events);
   });
@@ -130,7 +132,8 @@ export async function updateEvent(
 
 export async function deleteEvent(id: string): Promise<boolean> {
   return runExclusive(async () => {
-    const events = (await loadEvents()).events;
-    return writeEvents(events.filter((e) => e.id !== id));
+    const result = await loadEvents();
+    if (result.status !== 'ok' && result.status !== 'empty') return false;
+    return writeEvents(result.events.filter((e) => e.id !== id));
   });
 }
