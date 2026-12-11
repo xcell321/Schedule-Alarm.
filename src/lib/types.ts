@@ -1,0 +1,81 @@
+// Core types for the Schedule Alarm app (offline-first, no account, no sync).
+// Palette: cream #FCFBF9, navy #0E3A5D, amber #E8A33D — no green anywhere.
+
+export interface AlarmSetting {
+  id: string;
+  /** Minutes before the event start that this alarm rings. */
+  offsetMinutes: number;
+  /** Human label, e.g. "2 hours before". Derived from offsetMinutes. */
+  label: string;
+  enabled: boolean;
+  /** Id of a ringtone in RINGTONES. */
+  ringtoneId: string;
+  /** Minutes to snooze for. 0 disables snooze for this alarm. */
+  snoozeMinutes: number;
+}
+
+export interface ScheduleEvent {
+  id: string;
+  title: string;
+  /** ISO date, "YYYY-MM-DD" (local). */
+  date: string;
+  /** 24-hour time, "HH:MM". */
+  startTime: string;
+  /** 24-hour time, "HH:MM". */
+  endTime: string;
+  location: string;
+  /** JS getDay() numbers: Sunday = 0 … Saturday = 6. Empty = no repeat. */
+  repeatWeekdays: number[];
+  alarms: AlarmSetting[];
+  /** Original text the event was parsed from, if any. */
+  sourceText?: string;
+  createdAt: string;
+}
+
+export interface ParsedEvent {
+  title: string;
+  date: string;
+  startTime: string;
+  endTime: string;
+  location: string;
+  repeatWeekdays: number[];
+}
+
+/** Wake-up offsets offered in the UI, in minutes. */
+export const OFFSET_OPTIONS = [60, 90, 120, 180];
+
+/** Built-in ringtones. Custom uploads use their own ids. */
+export const RINGTONES: { id: string; name: string }[] = [
+  { id: 'morning-bell', name: 'Morning Bell' },
+  { id: 'gentle-chime', name: 'Gentle Chime' },
+  { id: 'sunrise', name: 'Sunrise' },
+  { id: 'loud-beep', name: 'Loud Beep' },
+];
+
+export const DEFAULT_SNOOZE_MINUTES = 10;
+export const DEFAULT_RINGTONE_ID = 'morning-bell';
+
+export function newEventId(): string {
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+export function newAlarm(offsetMinutes: number): AlarmSetting {
+  return {
+    id: newEventId(),
+    offsetMinutes,
+    label: alarmLabel(offsetMinutes),
+    enabled: true,
+    ringtoneId: DEFAULT_RINGTONE_ID,
+    snoozeMinutes: DEFAULT_SNOOZE_MINUTES,
+  };
+}
+
+/** "2 hours before", "30 minutes before", "1.5 hours before". */
+export function alarmLabel(offsetMinutes: number): string {
+  if (offsetMinutes < 60) {
+    return `${offsetMinutes} minute${offsetMinutes === 1 ? '' : 's'} before`;
+  }
+  const hours = offsetMinutes / 60;
+  const hoursText = Number.isInteger(hours) ? String(hours) : String(hours);
+  return `${hoursText} hour${hours === 1 ? '' : 's'} before`;
+}
