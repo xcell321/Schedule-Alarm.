@@ -16,7 +16,7 @@ type Props = {
   onUpdate: (event: ScheduleEvent) => void;
   onDelete: (event: ScheduleEvent) => void;
   onOpenSettings: (event: ScheduleEvent) => void;
-  onToggleAlarm: (event: ScheduleEvent, alarm: AlarmSetting) => void;
+  onToggleAlarm: (event: ScheduleEvent, alarm: AlarmSetting, next: boolean) => Promise<void>;
 };
 
 export default function EventDetailScreen({ event, onBack, onUpdate, onDelete, onOpenSettings, onToggleAlarm }: Props) {
@@ -210,7 +210,7 @@ export default function EventDetailScreen({ event, onBack, onUpdate, onDelete, o
                 </View>
                 <Toggle
                   value={alarm.enabled}
-                  onChange={() => onToggleAlarm(event, alarm)}
+                  onChange={(next) => void onToggleAlarm(event, alarm, next)}
                   label={`Alarm ${i + 1} for ${event.title}`}
                 />
               </View>

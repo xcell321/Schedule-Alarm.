@@ -17,7 +17,7 @@ type Props = {
   events: ScheduleEvent[];
   onOpenEvent: (event: ScheduleEvent) => void;
   onAdd: () => void;
-  onToggleAlarm: (event: ScheduleEvent, alarm: AlarmSetting) => void;
+  onToggleAlarm: (event: ScheduleEvent, alarm: AlarmSetting, next: boolean) => Promise<void>;
   onRequestPermissions: () => Promise<boolean | undefined>;
   /** Latest scheduling outcome; Task 9 renders the status banner from it. */
   alarmStatus?: 'ok' | 'denied' | 'failed' | 'unknown';
@@ -302,7 +302,7 @@ export default function HomeScreen({ events, onOpenEvent, onAdd, onToggleAlarm, 
                 </View>
                 <Toggle
                   value={alarm.enabled}
-                  onChange={() => onToggleAlarm(event, alarm)}
+                  onChange={(next) => void onToggleAlarm(event, alarm, next)}
                   label={`Alarm for ${event.title}`}
                 />
               </View>

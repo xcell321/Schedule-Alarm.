@@ -12,7 +12,7 @@ import { colors, radius, shadow, spacing } from '../theme';
 
 type Props = {
   onBack: () => void;
-  onSave: (event: ScheduleEvent) => Promise<void>;
+  onSave: (event: ScheduleEvent) => Promise<boolean>;
 };
 
 type Draft = {
@@ -132,8 +132,11 @@ export default function UploadScreen({ onBack, onSave }: Props) {
         sourceText: text.trim() || undefined,
         createdAt: new Date().toISOString(),
       };
-      await onSave(event);
-      setDrafts((prev) => prev.filter((_, i) => i !== index));
+      // Keep the draft when the save fails (R3-W16) — the user can
+      // retry from the same draft instead of retyping it.
+      if (await onSave(event)) {
+        setDrafts((prev) => prev.filter((_, i) => i !== index));
+      }
     } finally {
       setSavingIndex(null);
     }
