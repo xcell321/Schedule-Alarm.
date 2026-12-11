@@ -1,10 +1,16 @@
-import { useEffect, useState } from 'react';
-import { ActivityIndicator, Text, View } from 'react-native';
+import { useEffect, useRef, useState } from 'react';
+import { ActivityIndicator, Alert, AppState, Pressable, Text, View } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
 import * as Notifications from 'expo-notifications';
 import type { AlarmSetting, ScheduleEvent } from './src/lib/types';
 import { addEvent, deleteEvent, loadEvents, saveEvents, updateEvent } from './src/lib/storage';
-import { cancelEventAlarms, requestAlarmPermissions, scheduleEventAlarms } from './src/lib/notifications';
+import {
+  cancelEventAlarms,
+  reconcileAlarms,
+  requestAlarmPermissions,
+  scheduleEventAlarms,
+  type ScheduleOutcome,
+} from './src/lib/notifications';
 import { seedEvents } from './src/data/seedEvents';
 import { colors } from './src/theme';
 import SplashScreen from './src/screens/SplashScreen';
@@ -20,12 +26,81 @@ type Screen =
   | { name: 'detail'; eventId: string }
   | { name: 'settings'; eventId: string };
 
+/** Latest scheduling outcome, shown on Home (Task 9); 'unknown' until
+ * the first schedule attempt. */
+type AlarmStatus = 'ok' | 'denied' | 'failed' | 'unknown';
+
 export default function App() {
   const [screen, setScreen] = useState<Screen>({ name: 'splash' });
   const [events, setEvents] = useState<ScheduleEvent[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState(false);
+  const [alarmStatus, setAlarmStatus] = useState<AlarmStatus>('unknown');
+  /** Rows dropped as corrupt by the last load (Task 13); 0 means none. */
+  const [droppedCount, setDroppedCount] = useState(0);
 
-  // First run: load stored events, seed with the sample schedule when empty.
+  // Latest events for the foreground listener, which is subscribed once.
+  const eventsRef = useRef<ScheduleEvent[]>([]);
+  useEffect(() => {
+    eventsRef.current = events;
+  }, [events]);
+
+  // True while the last load failed, so a foreground re-sync never
+  // reconciles with the empty list of a failed load and wipes the OS
+  // schedule. Mirrors `loadError` for the once-subscribed listener.
+  const loadErrorRef = useRef(false);
+
+  /** Startup: load stored events, seed only when truly empty, then
+   * reconcile the OS schedule once before clearing loading. On a failed
+   * or corrupt load, show the error state and change nothing (B5). */
+  const bootstrap = async () => {
+    setLoading(true);
+    setLoadError(false);
+    loadErrorRef.current = false;
+    try {
+      await requestAlarmPermissions();
+    } catch {
+      // Permissions can be re-requested from Home > More.
+    }
+    let loaded: ScheduleEvent[];
+    try {
+      const result = await loadEvents();
+      setDroppedCount(result.droppedCount);
+      if (result.status === 'error' || result.status === 'corrupt') {
+        setLoadError(true);
+        loadErrorRef.current = true;
+        setLoading(false);
+        return;
+      }
+      if (result.status === 'empty') {
+        const seeds = await seedEvents();
+        await saveEvents(seeds);
+        loaded = seeds;
+      } else {
+        loaded = result.events;
+      }
+    } catch {
+      // A failed load must never seed over the user's data (B5).
+      setLoadError(true);
+      loadErrorRef.current = true;
+      setLoading(false);
+      return;
+    }
+    setEvents(loaded);
+    try {
+      const outcome = await reconcileAlarms(loaded);
+      setAlarmStatus(outcome.status);
+    } catch {
+      // reconcileAlarms reports failures as an outcome, never throws;
+      // this only guards the spinner against an unexpected throw.
+    }
+    setLoading(false);
+  };
+
+  // First run: set the foreground notification handler, bootstrap, and
+  // re-sync with the OS every time the app comes to the foreground
+  // (covers OS-cleared notifications and permission granted after the
+  // first run).
   useEffect(() => {
     // Alarms must also show while the app is in the foreground.
     Notifications.setNotificationHandler({
@@ -37,63 +112,73 @@ export default function App() {
         shouldSetBadge: false,
       }),
     });
-    (async () => {
-      try {
-        await requestAlarmPermissions();
-      } catch {
-        // Permissions can be re-requested from Home > More.
+    void bootstrap();
+    const subscription = AppState.addEventListener('change', (nextState) => {
+      if (nextState === 'active' && !loadErrorRef.current) {
+        void reconcileAlarms(eventsRef.current);
       }
-      try {
-        const stored = await loadEvents();
-        if (!stored || stored.length === 0) {
-          const seeds = await seedEvents();
-          await saveEvents(seeds);
-          setEvents(seeds);
-        } else {
-          setEvents(stored);
-        }
-      } catch {
-        const seeds = await seedEvents();
-        setEvents(seeds);
-      } finally {
-        setLoading(false);
-      }
-    })();
+    });
+    return () => subscription.remove();
   }, []);
 
-  /** After any change: cancel the event's old alarms, then schedule the new ones. */
-  const reschedule = async (event: ScheduleEvent) => {
+  /** Records the latest scheduling outcome and tells the user when the
+   * alarm is not actually set (B3). One place owns the message. */
+  const reportSchedulingOutcome = (outcome: ScheduleOutcome) => {
+    setAlarmStatus(outcome.status);
+    if (outcome.status === 'denied') {
+      Alert.alert(
+        'Alarm not set',
+        'Alarm not set — notifications are denied. Turn them on in Settings, then try again.',
+      );
+    } else if (outcome.status === 'failed') {
+      Alert.alert('Alarm not set', 'Alarm could not be scheduled — try again.');
+    }
+  };
+
+  /** After any change: cancel the event's old alarms, then schedule the new ones.
+   * Returns the scheduling outcome so callers can tell the user when the
+   * alarm is not actually set (B3). */
+  const reschedule = async (event: ScheduleEvent): Promise<ScheduleOutcome> => {
     try {
       await cancelEventAlarms(event);
     } catch {
       // No alarms scheduled yet — safe to ignore.
     }
     try {
-      await scheduleEventAlarms(event);
+      return await scheduleEventAlarms(event);
     } catch {
-      // Scheduling failed (e.g. permissions) — the event is still saved.
+      // scheduleEventAlarms reports failures as an outcome, never throws;
+      // this only guards against an unexpected throw.
+      return { status: 'failed', scheduled: 0, skippedPast: 0 };
     }
   };
 
   const handleSaveNew = async (event: ScheduleEvent) => {
-    try {
-      await addEvent(event);
-    } catch {
-      await saveEvents([...events, event]);
+    const saved = await addEvent(event);
+    if (!saved) {
+      Alert.alert("Couldn't save", "Couldn't save — try again.");
+      return;
     }
     setEvents((prev) => [...prev, event]);
-    await reschedule(event);
+    const outcome = await reschedule(event);
+    reportSchedulingOutcome(outcome);
+    if (outcome.status !== 'ok') {
+      // Stay on the Upload screen so the user can retry (B3).
+      return;
+    }
     setScreen({ name: 'detail', eventId: event.id });
   };
 
-  const handleUpdate = async (event: ScheduleEvent) => {
-    try {
-      await updateEvent(event.id, event);
-    } catch {
-      await saveEvents(events.map((e) => (e.id === event.id ? event : e)));
+  /** Returns true when the event was saved; false leaves the UI unchanged. */
+  const handleUpdate = async (event: ScheduleEvent): Promise<boolean> => {
+    const saved = await updateEvent(event.id, event);
+    if (!saved) {
+      Alert.alert("Couldn't save", "Couldn't save — try again.");
+      return false;
     }
     setEvents((prev) => prev.map((e) => (e.id === event.id ? event : e)));
-    await reschedule(event);
+    reportSchedulingOutcome(await reschedule(event));
+    return true;
   };
 
   const handleDelete = async (event: ScheduleEvent) => {
@@ -102,10 +187,10 @@ export default function App() {
     } catch {
       // Nothing scheduled — safe to ignore.
     }
-    try {
-      await deleteEvent(event.id);
-    } catch {
-      await saveEvents(events.filter((e) => e.id !== event.id));
+    const deleted = await deleteEvent(event.id);
+    if (!deleted) {
+      Alert.alert("Couldn't save", "Couldn't save — try again.");
+      return;
     }
     setEvents((prev) => prev.filter((e) => e.id !== event.id));
     setScreen({ name: 'home' });
@@ -116,13 +201,13 @@ export default function App() {
       ...event,
       alarms: event.alarms.map((a) => (a.id === alarm.id ? { ...a, enabled: !a.enabled } : a)),
     };
-    setEvents((prev) => prev.map((e) => (e.id === event.id ? updated : e)));
-    try {
-      await updateEvent(updated.id, updated);
-    } catch {
-      await saveEvents(events.map((e) => (e.id === event.id ? updated : e)));
+    const saved = await updateEvent(updated.id, updated);
+    if (!saved) {
+      Alert.alert("Couldn't save", "Couldn't save — try again.");
+      return;
     }
-    await reschedule(updated);
+    setEvents((prev) => prev.map((e) => (e.id === event.id ? updated : e)));
+    reportSchedulingOutcome(await reschedule(updated));
   };
 
   const currentEvent =
@@ -138,11 +223,33 @@ export default function App() {
           <ActivityIndicator size="large" color={colors.navy} />
           <Text style={{ marginTop: 12, color: colors.muted }}>Loading your schedules…</Text>
         </View>
+      ) : loadError ? (
+        <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', padding: 24 }}>
+          <Text style={{ fontSize: 18, fontWeight: '700', color: colors.ink, textAlign: 'center' }}>
+            {"Couldn't load your schedules — nothing was changed"}
+          </Text>
+          <Pressable
+            onPress={() => void bootstrap()}
+            style={{
+              marginTop: 24,
+              height: 48,
+              paddingHorizontal: 32,
+              borderRadius: 24,
+              backgroundColor: colors.navy,
+              alignItems: 'center',
+              justifyContent: 'center',
+            }}
+          >
+            <Text style={{ fontSize: 16, fontWeight: '700', color: colors.white }}>Retry</Text>
+          </Pressable>
+        </View>
       ) : screen.name === 'splash' ? (
         <SplashScreen onDone={() => setScreen({ name: 'home' })} />
       ) : screen.name === 'home' ? (
         <HomeScreen
           events={events}
+          alarmStatus={alarmStatus}
+          droppedCount={droppedCount}
           onOpenEvent={(event) => setScreen({ name: 'detail', eventId: event.id })}
           onAdd={() => setScreen({ name: 'upload' })}
           onToggleAlarm={handleToggleAlarm}
@@ -164,13 +271,16 @@ export default function App() {
           event={currentEvent}
           onBack={() => setScreen({ name: 'detail', eventId: currentEvent.id })}
           onSave={async (event) => {
-            await handleUpdate(event);
-            setScreen({ name: 'detail', eventId: event.id });
+            if (await handleUpdate(event)) {
+              setScreen({ name: 'detail', eventId: event.id });
+            }
           }}
         />
       ) : (
         <HomeScreen
           events={events}
+          alarmStatus={alarmStatus}
+          droppedCount={droppedCount}
           onOpenEvent={(event) => setScreen({ name: 'detail', eventId: event.id })}
           onAdd={() => setScreen({ name: 'upload' })}
           onToggleAlarm={handleToggleAlarm}

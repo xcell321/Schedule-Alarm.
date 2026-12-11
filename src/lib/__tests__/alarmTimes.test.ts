@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { computeAlarmTimes } from '../alarmTimes';
+import { computeAlarmTimes, occursOn } from '../alarmTimes';
 import { alarmLabel, newAlarm } from '../types';
 import type { ScheduleEvent } from '../types';
 
@@ -19,8 +19,13 @@ function makeEvent(overrides: Partial<ScheduleEvent> = {}): ScheduleEvent {
   };
 }
 
+// Pinned "now" for the pre-existing single-occurrence tests: before the
+// event, so the future-only filter keeps the occurrence. The default
+// `now` is the real current time, which would make these date-dependent.
+const nowBeforeEvent = new Date(2026, 11, 10, 0, 0);
+
 test('2h before 8:00 AM is 6:00 AM the same day', () => {
-  const times = computeAlarmTimes(makeEvent());
+  const times = computeAlarmTimes(makeEvent(), nowBeforeEvent);
   assert.equal(times.length, 1);
   assert.equal(times[0].at.getFullYear(), 2026);
   assert.equal(times[0].at.getMonth(), 11);
@@ -30,7 +35,7 @@ test('2h before 8:00 AM is 6:00 AM the same day', () => {
 });
 
 test('2h before 1:00 AM is 11:00 PM the previous day', () => {
-  const times = computeAlarmTimes(makeEvent({ startTime: '01:00', endTime: '02:00' }));
+  const times = computeAlarmTimes(makeEvent({ startTime: '01:00', endTime: '02:00' }), nowBeforeEvent);
   assert.equal(times.length, 1);
   assert.equal(times[0].at.getFullYear(), 2026);
   assert.equal(times[0].at.getMonth(), 11);
@@ -44,7 +49,7 @@ test('disabled alarms are skipped and results are earliest-first', () => {
   const alarm120 = newAlarm(120);
   const disabled = newAlarm(60);
   disabled.enabled = false;
-  const times = computeAlarmTimes(makeEvent({ alarms: [alarm30, alarm120, disabled] }));
+  const times = computeAlarmTimes(makeEvent({ alarms: [alarm30, alarm120, disabled] }), nowBeforeEvent);
   assert.equal(times.length, 2);
   assert.equal(times[0].alarm.offsetMinutes, 120); // 6:00 AM first
   assert.equal(times[1].alarm.offsetMinutes, 30); // 7:30 AM second
@@ -56,4 +61,61 @@ test('alarmLabel', () => {
   assert.equal(alarmLabel(90), '1.5 hours before');
   assert.equal(alarmLabel(120), '2 hours before');
   assert.equal(alarmLabel(180), '3 hours before');
+});
+
+// --- B1: recurring events expand into future occurrences ---
+
+function makeRepeatingEvent(): ScheduleEvent {
+  // IAS 301 Lab seed shape: date is a Friday, repeats Mon + Wed.
+  return makeEvent({ date: '2026-12-11', repeatWeekdays: [1, 3] });
+}
+
+test('repeating event: first occurrence is the next matching weekday, never the start date', () => {
+  const now = new Date(2026, 11, 11, 0, 0); // Fri 2026-12-11 00:00
+  const times = computeAlarmTimes(makeRepeatingEvent(), now);
+  assert.ok(times.length >= 2);
+  assert.equal(times[0].at.getFullYear(), 2026);
+  assert.equal(times[0].at.getMonth(), 11);
+  assert.equal(times[0].at.getDate(), 14); // Mon 2026-12-14
+  assert.equal(times[0].at.getHours(), 6);
+  assert.equal(times[0].at.getMinutes(), 0);
+  assert.equal(times[1].at.getDate(), 16); // Wed 2026-12-16
+  assert.equal(times[1].at.getHours(), 6);
+  assert.ok(times.every((t) => t.at.getDate() !== 11), 'no occurrence on Fri Dec 11');
+});
+
+test('occursOn: repeat weekday on/after the start date, never the start date itself when it is not a repeat weekday', () => {
+  const event = makeRepeatingEvent();
+  assert.equal(occursOn(event, '2026-12-14'), true); // Mon, repeat weekday
+  assert.equal(occursOn(event, '2026-12-21'), true); // Mon a week later
+  assert.equal(occursOn(event, '2026-12-11'), false); // Fri, not a repeat weekday
+  assert.equal(occursOn(event, '2026-12-09'), false); // Wed, but before the start date
+  assert.equal(occursOn(makeEvent(), '2026-12-11'), true); // non-repeating: its own date
+  assert.equal(occursOn(makeEvent(), '2026-12-12'), false);
+});
+
+test('non-repeating event returns exactly its single occurrence', () => {
+  const times = computeAlarmTimes(makeEvent(), nowBeforeEvent);
+  assert.equal(times.length, 1);
+  assert.equal(times[0].at.getDate(), 11);
+  assert.equal(times[0].at.getHours(), 6);
+});
+
+test('all returned occurrences are in the future when now is after the event start', () => {
+  const now = new Date(2026, 11, 11, 9, 0); // Fri 2026-12-11 09:00, after the 08:00 start
+  const repeating = computeAlarmTimes(makeRepeatingEvent(), now);
+  assert.ok(repeating.length >= 1);
+  assert.ok(repeating.every((t) => t.at.getTime() > now.getTime()));
+  assert.equal(repeating[0].at.getDate(), 14); // first is still Mon Dec 14
+  const single = computeAlarmTimes(makeEvent(), now);
+  assert.equal(single.length, 0); // non-repeating event already started: nothing left
+});
+
+test('default horizon is 28 days; an explicit horizon bounds the expansion', () => {
+  const now = new Date(2026, 11, 11, 0, 0);
+  const full = computeAlarmTimes(makeRepeatingEvent(), now);
+  // Mon/Wed from Dec 14 through Jan 8: Dec 14, 16, 21, 23, 28, 30, Jan 4, 6.
+  assert.equal(full.length, 8);
+  const week = computeAlarmTimes(makeRepeatingEvent(), now, 7);
+  assert.equal(week.length, 2); // Dec 14 and Dec 16 only
 });

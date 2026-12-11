@@ -2,38 +2,80 @@ import { useMemo, useState } from 'react';
 import { Pressable, ScrollView, Text, View } from 'react-native';
 import type { AlarmSetting, ScheduleEvent } from '../lib/types';
 import { formatDateLong, formatTime12h } from '../lib/parseSchedule';
-import { computeAlarmTimes } from '../lib/alarmTimes';
+import { computeAlarmTimes, occursOn } from '../lib/alarmTimes';
+import { addDaysIso, monthGridFor, toLocalIsoDate, weekDates } from '../lib/dates';
 import BottomNav, { type NavTab } from '../components/BottomNav';
 import EventCard from '../components/EventCard';
 import Logo from '../components/Logo';
 import Toggle from '../components/Toggle';
 import { colors, hhmm, radius, shadow, spacing } from '../theme';
 
-// The week Figma shows: Mon 7 – Sun 13, December 2026 (Fri 11 selected).
-const WEEK: { label: string; date: string }[] = [
-  { label: 'Mon', date: '2026-12-07' },
-  { label: 'Tue', date: '2026-12-08' },
-  { label: 'Wed', date: '2026-12-09' },
-  { label: 'Thu', date: '2026-12-10' },
-  { label: 'Fri', date: '2026-12-11' },
-  { label: 'Sat', date: '2026-12-12' },
-  { label: 'Sun', date: '2026-12-13' },
-];
+// Monday-first weekday labels for the week strip (weekDates is Monday-first).
+const WEEKDAY_LABELS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
 
 type Props = {
   events: ScheduleEvent[];
   onOpenEvent: (event: ScheduleEvent) => void;
   onAdd: () => void;
   onToggleAlarm: (event: ScheduleEvent, alarm: AlarmSetting) => void;
-  onRequestPermissions: () => void;
+  onRequestPermissions: () => Promise<boolean | undefined>;
+  /** Latest scheduling outcome; Task 9 renders the status banner from it. */
+  alarmStatus?: 'ok' | 'denied' | 'failed' | 'unknown';
+  /** Corrupt stored rows dropped by the last load; Task 13 renders the notice from it. */
+  droppedCount?: number;
 };
 
-export default function HomeScreen({ events, onOpenEvent, onAdd, onToggleAlarm, onRequestPermissions }: Props) {
+export default function HomeScreen({ events, onOpenEvent, onAdd, onToggleAlarm, onRequestPermissions, alarmStatus, droppedCount }: Props) {
   const [tab, setTab] = useState<NavTab>('home');
-  const [selectedDate, setSelectedDate] = useState('2026-12-11');
+  const [selectedDate, setSelectedDate] = useState(() => toLocalIsoDate(new Date()));
+  const [weekAnchor, setWeekAnchor] = useState(() => weekDates(toLocalIsoDate(new Date()))[0]);
+  const [monthCursor, setMonthCursor] = useState(() => {
+    const now = new Date();
+    return { year: now.getFullYear(), month: now.getMonth() };
+  });
+  // Result of the last "Check alarm permissions" tap; null until checked.
+  const [permissionResult, setPermissionResult] = useState<boolean | null>(null);
+
+  const selectDate = (iso: string) => {
+    setSelectedDate(iso);
+    setWeekAnchor(weekDates(iso)[0]);
+    const [year, month] = iso.split('-').map(Number);
+    setMonthCursor({ year, month: month - 1 });
+  };
+
+  const shiftWeek = (days: number) => {
+    setWeekAnchor((anchor) => addDaysIso(anchor, days));
+    setSelectedDate((date) => addDaysIso(date, days));
+  };
+
+  const shiftMonth = (delta: number) => {
+    setMonthCursor(({ year, month }) => {
+      const d = new Date(year, month + delta, 1);
+      return { year: d.getFullYear(), month: d.getMonth() };
+    });
+  };
+
+  const goToday = () => selectDate(toLocalIsoDate(new Date()));
+
+  /** Awaits the permission request and shows the one-line result. An
+   * undefined result (the request itself failed) reads as not allowed. */
+  const handleCheckPermissions = async () => {
+    const granted = await onRequestPermissions();
+    setPermissionResult(granted ?? false);
+  };
+
+  const weekLabel = new Date(
+    Number(weekAnchor.slice(0, 4)),
+    Number(weekAnchor.slice(5, 7)) - 1,
+    1,
+  ).toLocaleDateString('en-US', { month: 'long', year: 'numeric' });
+  const monthLabel = new Date(monthCursor.year, monthCursor.month, 1).toLocaleDateString('en-US', {
+    month: 'long',
+    year: 'numeric',
+  });
 
   const dayEvents = useMemo(
-    () => events.filter((e) => e.date === selectedDate).sort((a, b) => a.startTime.localeCompare(b.startTime)),
+    () => events.filter((e) => occursOn(e, selectedDate)).sort((a, b) => a.startTime.localeCompare(b.startTime)),
     [events, selectedDate],
   );
 
@@ -46,11 +88,16 @@ export default function HomeScreen({ events, onOpenEvent, onAdd, onToggleAlarm, 
   }, [events]);
 
   const monthEvents = useMemo(() => {
-    const set = new Set(events.filter((e) => e.date.startsWith('2026-12')).map((e) => Number(e.date.slice(8, 10))));
+    const set = new Set<number>();
+    const daysInMonth = new Date(monthCursor.year, monthCursor.month + 1, 0).getDate();
+    for (let day = 1; day <= daysInMonth; day++) {
+      const iso = toLocalIsoDate(new Date(monthCursor.year, monthCursor.month, day));
+      if (events.some((e) => occursOn(e, iso))) set.add(day);
+    }
     return set;
-  }, [events]);
+  }, [events, monthCursor]);
 
-  const isToday = selectedDate === '2026-12-11';
+  const isToday = selectedDate === toLocalIsoDate(new Date());
   const dayHeading = isToday ? 'Today' : formatDateLong(selectedDate);
 
   return (
@@ -79,17 +126,43 @@ export default function HomeScreen({ events, onOpenEvent, onAdd, onToggleAlarm, 
 
         {tab === 'home' && (
           <>
-            <Text style={{ fontSize: 13, fontWeight: '600', color: colors.muted, marginTop: 24 }}>
-              December 2026
-            </Text>
+            <View style={{ flexDirection: 'row', alignItems: 'center', marginTop: 24 }}>
+              <Pressable
+                onPress={() => shiftWeek(-7)}
+                accessibilityLabel="Previous week"
+                accessibilityRole="button"
+                style={{ width: 44, height: 44, alignItems: 'center', justifyContent: 'center' }}
+              >
+                <Text style={{ fontSize: 20, fontWeight: '600', color: colors.navy }}>‹</Text>
+              </Pressable>
+              <Text style={{ flex: 1, textAlign: 'center', fontSize: 13, fontWeight: '600', color: colors.muted }}>
+                {weekLabel}
+              </Text>
+              <Pressable
+                onPress={goToday}
+                accessibilityLabel="Go to today"
+                accessibilityRole="button"
+                style={{ height: 44, paddingHorizontal: 8, alignItems: 'center', justifyContent: 'center' }}
+              >
+                <Text style={{ fontSize: 13, fontWeight: '600', color: colors.navy }}>Today</Text>
+              </Pressable>
+              <Pressable
+                onPress={() => shiftWeek(7)}
+                accessibilityLabel="Next week"
+                accessibilityRole="button"
+                style={{ width: 44, height: 44, alignItems: 'center', justifyContent: 'center' }}
+              >
+                <Text style={{ fontSize: 20, fontWeight: '600', color: colors.navy }}>›</Text>
+              </Pressable>
+            </View>
             {/* week strip */}
             <View style={{ flexDirection: 'row', justifyContent: 'space-between', marginTop: 10 }}>
-              {WEEK.map((d) => {
-                const selected = d.date === selectedDate;
+              {weekDates(weekAnchor).map((date, i) => {
+                const selected = date === selectedDate;
                 return (
                   <Pressable
-                    key={d.date}
-                    onPress={() => setSelectedDate(d.date)}
+                    key={date}
+                    onPress={() => selectDate(date)}
                     style={{
                       width: 44,
                       height: 58,
@@ -102,12 +175,12 @@ export default function HomeScreen({ events, onOpenEvent, onAdd, onToggleAlarm, 
                     }}
                   >
                     <Text style={{ fontSize: 11, fontWeight: '500', color: selected ? colors.white : colors.muted }}>
-                      {d.label}
+                      {WEEKDAY_LABELS[i]}
                     </Text>
                     <Text
                       style={{ fontSize: 15, fontWeight: '600', color: selected ? colors.white : colors.ink, marginTop: 2 }}
                     >
-                      {Number(d.date.slice(8, 10))}
+                      {Number(date.slice(8, 10))}
                     </Text>
                   </Pressable>
                 );
@@ -143,6 +216,63 @@ export default function HomeScreen({ events, onOpenEvent, onAdd, onToggleAlarm, 
                   onPress={() => onOpenEvent(event)}
                 />
               ))
+            )}
+
+            {/* scheduling-status banner (B3): only when the alarm is not set */}
+            {alarmStatus === 'denied' && (
+              <View
+                accessibilityRole="alert"
+                style={{
+                  backgroundColor: colors.amberSoft,
+                  borderRadius: 18,
+                  paddingVertical: 10,
+                  paddingHorizontal: 16,
+                  alignItems: 'center',
+                  marginBottom: 12,
+                }}
+              >
+                <Text style={{ fontSize: 12, color: colors.navy, textAlign: 'center' }}>
+                  Alarms are off — notifications are denied. Turn them on in Settings.
+                </Text>
+              </View>
+            )}
+            {alarmStatus === 'failed' && (
+              <View
+                accessibilityRole="alert"
+                style={{
+                  backgroundColor: colors.amberSoft,
+                  borderRadius: 18,
+                  paddingVertical: 10,
+                  paddingHorizontal: 16,
+                  alignItems: 'center',
+                  marginBottom: 12,
+                }}
+              >
+                <Text style={{ fontSize: 12, color: colors.navy, textAlign: 'center' }}>
+                  An alarm could not be scheduled — try again.
+                </Text>
+              </View>
+            )}
+
+            {/* dropped-corrupt-row notice (B4): one line, once per launch */}
+            {droppedCount !== undefined && droppedCount > 0 && (
+              <View
+                accessibilityRole="alert"
+                style={{
+                  backgroundColor: colors.amberSoft,
+                  borderRadius: 18,
+                  paddingVertical: 10,
+                  paddingHorizontal: 16,
+                  alignItems: 'center',
+                  marginBottom: 12,
+                }}
+              >
+                <Text style={{ fontSize: 12, color: colors.navy, textAlign: 'center' }}>
+                  {droppedCount === 1
+                    ? '1 damaged event was removed.'
+                    : `${droppedCount} damaged events were removed.`}
+                </Text>
+              </View>
             )}
 
             {/* upcoming alarms */}
@@ -200,9 +330,35 @@ export default function HomeScreen({ events, onOpenEvent, onAdd, onToggleAlarm, 
 
         {tab === 'calendar' && (
           <>
-            <Text style={{ fontSize: 18, fontWeight: '700', color: colors.ink, marginTop: 24, marginBottom: 12 }}>
-              December 2026
-            </Text>
+            <View style={{ flexDirection: 'row', alignItems: 'center', marginTop: 24, marginBottom: 12 }}>
+              <Pressable
+                onPress={() => shiftMonth(-1)}
+                accessibilityLabel="Previous month"
+                accessibilityRole="button"
+                style={{ width: 44, height: 44, alignItems: 'center', justifyContent: 'center' }}
+              >
+                <Text style={{ fontSize: 20, fontWeight: '600', color: colors.navy }}>‹</Text>
+              </Pressable>
+              <Text style={{ flex: 1, textAlign: 'center', fontSize: 18, fontWeight: '700', color: colors.ink }}>
+                {monthLabel}
+              </Text>
+              <Pressable
+                onPress={goToday}
+                accessibilityLabel="Go to today"
+                accessibilityRole="button"
+                style={{ height: 44, paddingHorizontal: 8, alignItems: 'center', justifyContent: 'center' }}
+              >
+                <Text style={{ fontSize: 13, fontWeight: '600', color: colors.navy }}>Today</Text>
+              </Pressable>
+              <Pressable
+                onPress={() => shiftMonth(1)}
+                accessibilityLabel="Next month"
+                accessibilityRole="button"
+                style={{ width: 44, height: 44, alignItems: 'center', justifyContent: 'center' }}
+              >
+                <Text style={{ fontSize: 20, fontWeight: '600', color: colors.navy }}>›</Text>
+              </Pressable>
+            </View>
             <View
               style={{
                 backgroundColor: colors.card,
@@ -220,17 +376,17 @@ export default function HomeScreen({ events, onOpenEvent, onAdd, onToggleAlarm, 
                   </Text>
                 ))}
               </View>
-              {monthGrid().map((week, wi) => (
+              {monthGridFor(monthCursor.year, monthCursor.month).map((week, wi) => (
                 <View key={wi} style={{ flexDirection: 'row' }}>
                   {week.map((day, di) => {
-                    const date = day ? `2026-12-${String(day).padStart(2, '0')}` : null;
+                    const date = day ? toLocalIsoDate(new Date(monthCursor.year, monthCursor.month, day)) : null;
                     const selected = date === selectedDate;
                     const hasEvent = day !== null && monthEvents.has(day);
                     return (
                       <Pressable
                         key={di}
                         disabled={!date}
-                        onPress={() => date && setSelectedDate(date)}
+                        onPress={() => date && selectDate(date)}
                         style={{ flex: 1, alignItems: 'center', paddingVertical: 6 }}
                       >
                         {day !== null && (
@@ -306,7 +462,7 @@ export default function HomeScreen({ events, onOpenEvent, onAdd, onToggleAlarm, 
               </Text>
             </View>
             <Pressable
-              onPress={onRequestPermissions}
+              onPress={() => void handleCheckPermissions()}
               style={{
                 backgroundColor: colors.card,
                 borderRadius: radius.lg,
@@ -321,6 +477,11 @@ export default function HomeScreen({ events, onOpenEvent, onAdd, onToggleAlarm, 
               <Text style={{ fontSize: 13, color: colors.muted, marginTop: 4 }}>
                 Makes sure alarms can ring on Silent &amp; Do Not Disturb.
               </Text>
+              {permissionResult !== null && (
+                <Text style={{ fontSize: 13, color: colors.muted, marginTop: 4 }}>
+                  {permissionResult ? 'Allowed' : 'Denied — open Settings to allow notifications'}
+                </Text>
+              )}
             </Pressable>
           </>
         )}
@@ -328,25 +489,4 @@ export default function HomeScreen({ events, onOpenEvent, onAdd, onToggleAlarm, 
       <BottomNav active={tab} onNavigate={setTab} onAdd={onAdd} />
     </View>
   );
-}
-
-/** December 2026, Sunday-first grid. Dec 1 is a Tuesday, so 2 blank cells first. */
-function monthGrid(): (number | null)[][] {
-  const weeks: (number | null)[][] = [];
-  let day = 1;
-  // first week: Sun, Mon blank; Tue 1 ... Sat 5
-  let week: (number | null)[] = [null, null];
-  while (day <= 31) {
-    week.push(day);
-    day += 1;
-    if (week.length === 7) {
-      weeks.push(week);
-      week = [];
-    }
-  }
-  if (week.length > 0) {
-    while (week.length < 7) week.push(null);
-    weeks.push(week);
-  }
-  return weeks;
 }

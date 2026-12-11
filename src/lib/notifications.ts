@@ -23,10 +23,9 @@
 // so alarms also show while the app is in the foreground.
 
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import * as Notifications from 'expo-notifications';
-import { Platform } from 'react-native';
 import { computeAlarmTimes } from './alarmTimes';
 import { formatTime12h } from './parseSchedule';
+import { runExclusive } from './storage';
 import { alarmLabel } from './types';
 import type { AlarmSetting, ScheduleEvent } from './types';
 
@@ -34,6 +33,29 @@ export const ALARM_CHANNEL_ID = 'alarms';
 const NOTIFICATION_IDS_KEY = '@schedule-alarm/notification-ids/v1';
 
 type EventNotificationIds = Record<string, string[]>;
+
+/**
+ * The native modules, loaded lazily on first use instead of at module
+ * top level. `react-native` and `expo-notifications` ship Flow-typed
+ * entry points the node loader cannot parse, so a static import makes
+ * this module unimportable under node/tsx — and the pure helpers below
+ * (`summariseScheduling`, `planReconciliation`) must stay unit-testable
+ * there. On device Metro resolves the same modules; behaviour there is
+ * unchanged. The promise is cached, so the native layer loads once.
+ */
+type NativeModules = {
+  Notifications: typeof import('expo-notifications');
+  Platform: typeof import('react-native').Platform;
+};
+
+let nativeModules: Promise<NativeModules> | null = null;
+
+function getNativeModules(): Promise<NativeModules> {
+  nativeModules ??= Promise.all([import('expo-notifications'), import('react-native')]).then(
+    ([Notifications, reactNative]) => ({ Notifications, Platform: reactNative.Platform }),
+  );
+  return nativeModules;
+}
 
 async function readIdMap(): Promise<EventNotificationIds> {
   try {
@@ -46,20 +68,37 @@ async function readIdMap(): Promise<EventNotificationIds> {
   }
 }
 
-async function writeIdMap(map: EventNotificationIds): Promise<void> {
+/**
+ * Best-effort write that reports its result: true when the map was
+ * stored, false when storage failed. Callers surface a false as a
+ * failed scheduling outcome instead of silent success.
+ */
+async function writeIdMap(map: EventNotificationIds): Promise<boolean> {
   try {
     await AsyncStorage.setItem(NOTIFICATION_IDS_KEY, JSON.stringify(map));
+    return true;
   } catch {
-    // Id bookkeeping is best-effort; a failed write must not break alarms.
+    // Id bookkeeping is best-effort; a failed write must not break alarms —
+    // but the caller now reports it instead of pretending success.
+    return false;
   }
 }
 
-async function ensureAlarmChannel(): Promise<void> {
-  if (Platform.OS !== 'android') return;
+/** Records one event's notification ids through the shared write queue. */
+async function recordEventIds(eventId: string, ids: string[]): Promise<boolean> {
+  return runExclusive(async () => {
+    const map = await readIdMap();
+    map[eventId] = ids;
+    return writeIdMap(map);
+  });
+}
+
+async function ensureAlarmChannel(native: NativeModules): Promise<void> {
+  if (native.Platform.OS !== 'android') return;
   try {
-    await Notifications.setNotificationChannelAsync(ALARM_CHANNEL_ID, {
+    await native.Notifications.setNotificationChannelAsync(ALARM_CHANNEL_ID, {
       name: 'Alarms',
-      importance: Notifications.AndroidImportance.MAX,
+      importance: native.Notifications.AndroidImportance.MAX,
       sound: 'default',
       vibrationPattern: [0, 250, 250, 250],
       lightColor: '#E8A33D',
@@ -72,9 +111,9 @@ async function ensureAlarmChannel(): Promise<void> {
   }
 }
 
-async function hasPermission(): Promise<boolean> {
+async function hasPermission(native: NativeModules): Promise<boolean> {
   try {
-    const { status } = await Notifications.getPermissionsAsync();
+    const { status } = await native.Notifications.getPermissionsAsync();
     return status === 'granted';
   } catch {
     return false;
@@ -83,71 +122,219 @@ async function hasPermission(): Promise<boolean> {
 
 /** Asks the user for notification permission. Returns true if granted. */
 export async function requestAlarmPermissions(): Promise<boolean> {
-  if (Platform.OS === 'web') return false;
   try {
-    const current = await Notifications.getPermissionsAsync();
+    const native = await getNativeModules();
+    if (native.Platform.OS === 'web') return false;
+    const current = await native.Notifications.getPermissionsAsync();
     if (current.status === 'granted') return true;
-    const requested = await Notifications.requestPermissionsAsync();
+    const requested = await native.Notifications.requestPermissionsAsync();
     return requested.status === 'granted';
   } catch {
     return false;
   }
 }
 
+/** Truthful outcome of a scheduling attempt: what happened, how many
+ * notifications were actually scheduled, and how many wanted alarms had
+ * already passed their ring time. */
+export type ScheduleOutcome = {
+  status: 'ok' | 'denied' | 'failed';
+  scheduled: number;
+  skippedPast: number;
+};
+
+/**
+ * Pure outcome rule, the tested seam: an error is always 'failed' (and
+ * nothing may be relied on as scheduled); without an error, a missing
+ * permission is 'denied' (also nothing scheduled); otherwise 'ok' with
+ * the counts as measured. `skippedPast` passes through in every case —
+ * a past alarm is skipped whether permission was granted or not.
+ */
+export function summariseScheduling(args: {
+  granted: boolean;
+  scheduled: number;
+  skippedPast: number;
+  error?: unknown;
+}): ScheduleOutcome {
+  if (args.error !== undefined) {
+    return { status: 'failed', scheduled: 0, skippedPast: args.skippedPast };
+  }
+  if (!args.granted) {
+    return { status: 'denied', scheduled: 0, skippedPast: args.skippedPast };
+  }
+  return { status: 'ok', scheduled: args.scheduled, skippedPast: args.skippedPast };
+}
+
+/** Pure reconcile plan: how many alarms the forward window wants, how
+ * many of them are still in the future, and how many already passed. */
+export interface ReconcilePlan {
+  /** Alarms the forward window wants (scheduled + skipped-past). */
+  wanted: number;
+  /** Alarms still in the future, so actually schedulable. */
+  scheduled: number;
+  /** Wanted alarms whose ring time already passed. */
+  skippedPast: number;
+}
+
+/**
+ * Pure plan for one reconcile pass. The window is the same window
+ * `computeAlarmTimes` uses, counted twice — once from the start of today
+ * (everything the window wants) and once from `now` (what is still
+ * schedulable). Alarms whose ring time fell before today started belong
+ * to yesterday's plan, not this window's, so they are not counted.
+ */
+export function planReconciliation(
+  events: ScheduleEvent[],
+  now: Date = new Date(),
+): ReconcilePlan {
+  const dayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  let wanted = 0;
+  let scheduled = 0;
+  for (const event of events) {
+    wanted += computeAlarmTimes(event, dayStart).length;
+    scheduled += computeAlarmTimes(event, now).length;
+  }
+  return { wanted, scheduled, skippedPast: wanted - scheduled };
+}
+
+/** Schedules one alarm notification; returns the OS notification id. */
+async function scheduleOneAlarm(
+  native: NativeModules,
+  event: ScheduleEvent,
+  alarm: AlarmSetting,
+  at: Date,
+): Promise<string> {
+  return native.Notifications.scheduleNotificationAsync({
+    content: {
+      title: event.title,
+      body: `Alarm — ${formatTime12h(event.startTime)} · ${alarmLabel(alarm.offsetMinutes)}`,
+      // Ringtone choice is stored on the alarm; the channel sound is
+      // 'default' until a custom sound file is bundled (future work).
+      sound: 'default',
+    },
+    trigger: { type: native.Notifications.SchedulableTriggerInputTypes.DATE, date: at },
+  });
+}
+
 /**
  * Schedules one local notification per enabled alarm, at its computed
- * time. Past times are skipped. Returns the scheduled notification ids.
- * No-ops (returns []) on web or when permission is denied.
+ * time. Returns a truthful outcome: 'denied' when permission is not
+ * granted (nothing scheduled), 'failed' when scheduling — or recording
+ * the ids — fails, 'ok' with the count scheduled. Past times are
+ * counted in `skippedPast`, never silently dropped. No-op on web
+ * ('denied').
  */
-export async function scheduleEventAlarms(event: ScheduleEvent): Promise<string[]> {
-  if (Platform.OS === 'web') return [];
+export async function scheduleEventAlarms(event: ScheduleEvent): Promise<ScheduleOutcome> {
+  const plan = planReconciliation([event]);
+  let granted = false;
+  const ids: string[] = [];
   try {
-    if (!(await hasPermission())) return [];
-    await ensureAlarmChannel();
-
-    const now = Date.now();
-    const ids: string[] = [];
-    for (const { alarm, at } of computeAlarmTimes(event)) {
-      if (at.getTime() <= now) continue;
-      const id = await Notifications.scheduleNotificationAsync({
-        content: {
-          title: event.title,
-          body: `Alarm — ${formatTime12h(event.startTime)} · ${alarmLabel(alarm.offsetMinutes)}`,
-          // Ringtone choice is stored on the alarm; the channel sound is
-          // 'default' until a custom sound file is bundled (future work).
-          sound: 'default',
-        },
-        trigger: { type: Notifications.SchedulableTriggerInputTypes.DATE, date: at },
-      });
-      ids.push(id);
+    const native = await getNativeModules();
+    if (native.Platform.OS === 'web') {
+      return summariseScheduling({ granted: false, scheduled: 0, skippedPast: plan.skippedPast });
     }
-
-    const map = await readIdMap();
-    map[event.id] = ids;
-    await writeIdMap(map);
-    return ids;
-  } catch {
-    return [];
+    granted = await hasPermission(native);
+    if (!granted) {
+      return summariseScheduling({ granted: false, scheduled: 0, skippedPast: plan.skippedPast });
+    }
+    await ensureAlarmChannel(native);
+    for (const { alarm, at } of computeAlarmTimes(event)) {
+      ids.push(await scheduleOneAlarm(native, event, alarm, at));
+    }
+    const mapOk = await recordEventIds(event.id, ids);
+    if (!mapOk) {
+      return summariseScheduling({
+        granted,
+        scheduled: 0,
+        skippedPast: plan.skippedPast,
+        error: new Error('Failed to record scheduled notification ids'),
+      });
+    }
+    return summariseScheduling({ granted, scheduled: ids.length, skippedPast: plan.skippedPast });
+  } catch (error) {
+    // Best-effort: record any ids scheduled before the failure, so a
+    // later cancel or reconcile can remove them instead of leaving
+    // orphaned alarms ringing with no record.
+    if (ids.length > 0) {
+      await recordEventIds(event.id, ids).catch(() => undefined);
+    }
+    return summariseScheduling({ granted, scheduled: 0, skippedPast: plan.skippedPast, error });
   }
 }
 
 /** Cancels every scheduled notification for an event. Safe no-op if none. */
 export async function cancelEventAlarms(event: ScheduleEvent): Promise<void> {
-  if (Platform.OS === 'web') return;
   try {
-    const map = await readIdMap();
-    const ids = map[event.id] ?? [];
-    for (const id of ids) {
-      try {
-        await Notifications.cancelScheduledNotificationAsync(id);
-      } catch {
-        // One stale id must not block the rest.
+    const native = await getNativeModules();
+    if (native.Platform.OS === 'web') return;
+    await runExclusive(async () => {
+      const map = await readIdMap();
+      const ids = map[event.id] ?? [];
+      for (const id of ids) {
+        try {
+          await native.Notifications.cancelScheduledNotificationAsync(id);
+        } catch {
+          // One stale id must not block the rest.
+        }
       }
-    }
-    delete map[event.id];
-    await writeIdMap(map);
+      delete map[event.id];
+      await writeIdMap(map);
+    });
   } catch {
     // Never throw to the UI.
+  }
+}
+
+/**
+ * Reconciles the OS schedule with the stored events, in one pass:
+ * cancels every id in the stored id-map, schedules fresh from the
+ * expanded `computeAlarmTimes` for all events, then writes the fresh
+ * id-map — the whole pass inside the shared write queue, so no
+ * concurrent schedule/cancel can interleave a stale map. Idempotent:
+ * a restart never duplicates, and an OS-cleared schedule is rebuilt.
+ */
+export async function reconcileAlarms(events: ScheduleEvent[]): Promise<ScheduleOutcome> {
+  const plan = planReconciliation(events);
+  let granted = false;
+  try {
+    const native = await getNativeModules();
+    if (native.Platform.OS === 'web') {
+      return summariseScheduling({ granted: false, scheduled: 0, skippedPast: plan.skippedPast });
+    }
+    granted = await hasPermission(native);
+    if (!granted) {
+      return summariseScheduling({ granted: false, scheduled: 0, skippedPast: plan.skippedPast });
+    }
+    await ensureAlarmChannel(native);
+    let scheduled = 0;
+    await runExclusive(async () => {
+      const staleMap = await readIdMap();
+      for (const ids of Object.values(staleMap)) {
+        for (const id of ids) {
+          try {
+            await native.Notifications.cancelScheduledNotificationAsync(id);
+          } catch {
+            // One stale id must not block the rest.
+          }
+        }
+      }
+      const freshMap: EventNotificationIds = {};
+      for (const event of events) {
+        const ids: string[] = [];
+        for (const { alarm, at } of computeAlarmTimes(event)) {
+          ids.push(await scheduleOneAlarm(native, event, alarm, at));
+        }
+        freshMap[event.id] = ids;
+        scheduled += ids.length;
+      }
+      const mapOk = await writeIdMap(freshMap);
+      if (!mapOk) {
+        throw new Error('Failed to record scheduled notification ids');
+      }
+    });
+    return summariseScheduling({ granted, scheduled, skippedPast: plan.skippedPast });
+  } catch (error) {
+    return summariseScheduling({ granted, scheduled: 0, skippedPast: plan.skippedPast, error });
   }
 }
 
@@ -157,18 +344,19 @@ export async function scheduleSnooze(
   alarm: AlarmSetting,
   minutes: number,
 ): Promise<void> {
-  if (Platform.OS === 'web') return;
   try {
-    if (!(await hasPermission())) return;
-    await ensureAlarmChannel();
-    await Notifications.scheduleNotificationAsync({
+    const native = await getNativeModules();
+    if (native.Platform.OS === 'web') return;
+    if (!(await hasPermission(native))) return;
+    await ensureAlarmChannel(native);
+    await native.Notifications.scheduleNotificationAsync({
       content: {
         title: event.title,
         body: `Alarm — ${formatTime12h(event.startTime)} · snoozed ${minutes} min`,
         sound: 'default',
       },
       trigger: {
-        type: Notifications.SchedulableTriggerInputTypes.DATE,
+        type: native.Notifications.SchedulableTriggerInputTypes.DATE,
         date: new Date(Date.now() + minutes * 60_000),
       },
     });
