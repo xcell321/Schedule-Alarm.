@@ -9,9 +9,15 @@ export const colors = {
   line: '#E5E7EB',
   ink: '#0F172A',
   muted: '#6B7280',
+  /** Darker muted for small text on light fills — muted is 4.21:1 on
+   * chipBg (below the 4.5:1 text minimum); this is 6.58:1 (W34). */
+  mutedDark: '#4B5563',
   navy: '#0E3A5D',
   navyDark: '#16406B',
   amber: '#E8A33D',
+  /** Darker amber for the month-grid event dot — amber is 2.16:1 on
+   * white (below the 3:1 non-text minimum); this is 5.02:1 (W34). */
+  amberDark: '#B45309',
   amberSoft: '#FDF0D5',
   chipBg: '#EAF0F6',
   danger: '#B42318',
@@ -45,16 +51,14 @@ export function subtractMinutes(time: string, minutes: number): string {
 /** "2h" / "1.5h" / "30 min" — short offset for chips. */
 export function offsetShort(minutes: number): string {
   if (minutes < 60) return `${minutes} min`;
-  const hours = minutes / 60;
-  return Number.isInteger(hours) ? `${hours}h` : `${hours}h`;
+  return `${minutes / 60}h`;
 }
 
 /** "2 hours before" / "30 minutes before" / "1.5 hours before". */
 export function offsetLabel(minutes: number): string {
   if (minutes < 60) return `${minutes} minutes before`;
   const hours = minutes / 60;
-  const n = Number.isInteger(hours) ? String(hours) : String(hours);
-  return `${n} hour${hours === 1 ? '' : 's'} before`;
+  return `${hours} hour${hours === 1 ? '' : 's'} before`;
 }
 
 /** "HH:MM" (24h) from a Date. */

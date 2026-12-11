@@ -23,6 +23,12 @@ export interface ScheduleEvent {
   startTime: string;
   /** 24-hour time, "HH:MM". */
   endTime: string;
+  /**
+   * True when `endTime` falls on the day after `date` (a late-night event
+   * whose end wraps past midnight, e.g. 23:30–00:30). Absent/false means
+   * the end is on the same day as the start.
+   */
+  endTimeNextDay?: boolean;
   location: string;
   /** JS getDay() numbers: Sunday = 0 … Saturday = 6. Empty = no repeat. */
   repeatWeekdays: number[];
@@ -37,6 +43,8 @@ export interface ParsedEvent {
   date: string;
   startTime: string;
   endTime: string;
+  /** True when `endTime` wraps past midnight to the next day. */
+  endTimeNextDay: boolean;
   location: string;
   repeatWeekdays: number[];
 }
@@ -83,6 +91,16 @@ export function withAlarmToggled(event: ScheduleEvent, alarmId: string, next: bo
   return {
     ...event,
     alarms: event.alarms.map((a) => (a.id === alarmId ? { ...a, enabled: next } : a)),
+  };
+}
+
+/** Returns a new event with every alarm disabled (R5-C6/S27): the
+ * record-only save for an event whose start is still ahead but whose
+ * ring times have all passed — it is kept as a record, not refused. */
+export function withAllAlarmsDisabled(event: ScheduleEvent): ScheduleEvent {
+  return {
+    ...event,
+    alarms: event.alarms.map((a) => ({ ...a, enabled: false })),
   };
 }
 

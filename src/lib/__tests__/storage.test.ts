@@ -1,8 +1,27 @@
-import { test } from 'node:test';
+import { beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { addEvent, deleteEvent, EVENTS_KEY, loadEvents, parseStoredEvents, updateEvent } from '../storage';
+import {
+  addEvent,
+  clearEventsCache,
+  deleteEvent,
+  EVENTS_KEY,
+  loadEvents,
+  parseStoredEvents,
+  prunePastOneOffEvents,
+  runExclusive,
+  updateEvent,
+  WRITE_QUEUE_TIMEOUT_MS,
+} from '../storage';
+import { addDaysIso, toLocalIsoDate } from '../dates';
 import type { ScheduleEvent } from '../types';
+
+// R5-E1 (W32): the in-memory cache must never leak between tests — a
+// stale cache would make a patched-AsyncStorage test read yesterday's
+// store instead of the mock in front of it.
+beforeEach(() => {
+  clearEventsCache();
+});
 
 function makeEvent(id: string, title: string): ScheduleEvent {
   return {
@@ -52,6 +71,18 @@ test('parseStoredEvents(valid JSON of two events) is ok with both events', () =>
   assert.equal(result.status, 'ok');
   assert.deepEqual(result.events, events);
   assert.equal(result.droppedCount, 0);
+});
+
+// R5-A10 (S7): a stored list with the same id twice drops the
+// duplicate, keeping the first, and reports it in droppedCount — two
+// rows with one id must never collapse the id-map (or double-ring).
+test('duplicate event ids are rejected on load', () => {
+  const first = makeEvent('e1', 'First');
+  const duplicate = makeEvent('e1', 'Second with the same id');
+  const result = parseStoredEvents(JSON.stringify([first, duplicate]));
+  assert.equal(result.status, 'ok');
+  assert.deepEqual(result.events, [first]);
+  assert.equal(result.droppedCount, 1);
 });
 
 // B4: a stored row without an `alarms` array must be dropped, not
@@ -192,9 +223,9 @@ test('deleteEvent returns false and never writes when the payload is corrupt (R2
   assert.equal(setItemCalled, false);
 });
 
-// R2-B1: updateEvent is safe by accident — findIndex on [] is -1, so it
-// returns false without writing. This pins that behaviour; if it ever
-// fails, the plan's "do not touch updateEvent" decision must be revisited.
+// R2-B1, now an explicit gate (R5-E1/S34): a failing read must never
+// be treated as an empty store — updateEvent refuses and writes
+// nothing, the same gate addEvent/deleteEvent already had.
 test('updateEvent returns false and never writes when the read throws (R2-B1)', async (t) => {
   const origGetItem = AsyncStorage.getItem;
   const origSetItem = AsyncStorage.setItem;
@@ -253,4 +284,192 @@ test('addEvent succeeds on an empty store', async (t) => {
 
   assert.equal(await addEvent(makeEvent('e1', 'First')), true);
   assert.deepEqual(JSON.parse(captured as string), [makeEvent('e1', 'First')]);
+});
+
+// ---------------------------------------------------------------------------
+// R5-E1 (W32, S34, S35, S46, S67)
+// ---------------------------------------------------------------------------
+
+/** An event `daysAhead` from today, computed from the test's `now` —
+// never a fixed calendar date. */
+function relativeEvent(
+  id: string,
+  daysAhead: number,
+  startTime = '08:00',
+  endTime = '09:00',
+  extra: Partial<ScheduleEvent> = {},
+): ScheduleEvent {
+  return {
+    ...makeEvent(id, id),
+    date: addDaysIso(toLocalIsoDate(new Date()), daysAhead),
+    startTime,
+    endTime,
+    ...extra,
+  };
+}
+
+/** Patches AsyncStorage with an in-memory Map seeded with `events`,
+ * counts get/set calls, and restores the originals after the test. */
+function patchStoreWith(
+  t: { after: (fn: () => void) => void },
+  events: ScheduleEvent[],
+  raw?: string,
+) {
+  const store = new Map<string, string>();
+  store.set(EVENTS_KEY, raw ?? JSON.stringify(events));
+  let getCalls = 0;
+  let setCalls = 0;
+  const origGetItem = AsyncStorage.getItem;
+  const origSetItem = AsyncStorage.setItem;
+  AsyncStorage.getItem = async (key: string) => {
+    getCalls += 1;
+    return store.get(key) ?? null;
+  };
+  AsyncStorage.setItem = async (key: string, value: string) => {
+    setCalls += 1;
+    store.set(key, value);
+  };
+  t.after(() => {
+    AsyncStorage.getItem = origGetItem;
+    AsyncStorage.setItem = origSetItem;
+  });
+  return { store, getCalls: () => getCalls, setCalls: () => setCalls };
+}
+
+test("parseStoredEvents('  []  ') is empty, not ok (S67)", () => {
+  const result = parseStoredEvents('  []  ');
+  assert.equal(result.status, 'empty');
+  assert.deepEqual(result.events, []);
+  assert.equal(result.droppedCount, 0);
+});
+
+test("loadEvents treats whitespace-padded '[]' as empty, so the app seeds (S67)", async (t) => {
+  patchStoreWith(t, [], '  []  ');
+  const result = await loadEvents();
+  assert.equal(result.status, 'empty');
+  assert.deepEqual(result.events, []);
+});
+
+test('updateEvent returns false and never writes when the payload is corrupt (S34)', async (t) => {
+  const origGetItem = AsyncStorage.getItem;
+  const origSetItem = AsyncStorage.setItem;
+  let setItemCalled = false;
+  AsyncStorage.getItem = async () => 'not json';
+  AsyncStorage.setItem = async () => {
+    setItemCalled = true;
+  };
+  t.after(() => {
+    AsyncStorage.getItem = origGetItem;
+    AsyncStorage.setItem = origSetItem;
+  });
+
+  assert.equal(await updateEvent('e1', { title: 'Changed' }), false);
+  assert.equal(setItemCalled, false);
+});
+
+test('updateEvent strips non-allowlisted fields and re-validates the merged row (S35)', async (t) => {
+  const patched = patchStoreWith(t, [makeEvent('e1', 'First')]);
+
+  // `extraField` is not a ScheduleEvent field, `createdAt` is immutable,
+  // and `id` must never move — none of them may land in storage.
+  assert.equal(
+    await updateEvent('e1', {
+      title: 'Renamed',
+      extraField: 'x',
+      createdAt: '2000-01-01T00:00:00.000Z',
+      id: 'other',
+    } as unknown as Partial<ScheduleEvent>),
+    true,
+  );
+  const loaded = await loadEvents();
+  assert.equal(loaded.events[0].title, 'Renamed');
+  assert.equal('extraField' in loaded.events[0], false);
+  assert.equal(loaded.events[0].createdAt, '2026-12-11T00:00:00.000Z');
+  assert.equal(loaded.events[0].id, 'e1');
+
+  // Re-validation: a patch that breaks the row is refused and the stored
+  // row is left untouched.
+  assert.equal(await updateEvent('e1', { date: '2026-13-40' }), false);
+  const reloaded = await loadEvents();
+  assert.equal(reloaded.events[0].date, '2026-12-14');
+  assert.equal(reloaded.events[0].title, 'Renamed');
+  assert.equal(patched.setCalls(), 1);
+});
+
+test('loadEvents does not re-read from disk on every call (W32)', async (t) => {
+  const patched = patchStoreWith(t, [relativeEvent('e1', 2)]);
+  const first = await loadEvents();
+  assert.equal(first.status, 'ok');
+  assert.equal(first.events.length, 1);
+  const second = await loadEvents();
+  assert.deepEqual(second.events, first.events);
+  assert.equal(patched.getCalls(), 1);
+});
+
+test('a load + update + load sequence uses fewer AsyncStorage reads than before (W32)', async (t) => {
+  const patched = patchStoreWith(t, [relativeEvent('e1', 2)]);
+  await loadEvents();
+  assert.equal(await updateEvent('e1', { title: 'Renamed' }), true);
+  await loadEvents();
+  // Without the cache this sequence reads three times (one per load);
+  // with it the update's internal load is a cache hit and only the
+  // post-write load re-reads — 2 reads, 1 write.
+  assert.equal(patched.getCalls(), 2);
+  assert.equal(patched.setCalls(), 1);
+});
+
+test('loadEvents prunes wholly-past one-off events but keeps recurring and future ones (W32)', async (t) => {
+  const now = new Date();
+  const past = relativeEvent('past', -2);
+  const future = relativeEvent('future', 2);
+  const recurring = relativeEvent('recurring', -7, '08:00', '09:00', {
+    repeatWeekdays: [0, 1, 2, 3, 4, 5, 6],
+  });
+  patchStoreWith(t, [past, future, recurring]);
+  const loaded = await loadEvents(now);
+  assert.equal(loaded.status, 'ok');
+  assert.deepEqual(
+    loaded.events.map((e) => e.id).sort(),
+    ['future', 'recurring'],
+  );
+  assert.equal(loaded.prunedCount, 1);
+});
+
+test('prunePastOneOffEvents keeps an ongoing one-off event (W32)', () => {
+  const now = new Date();
+  const start = new Date(now.getTime() - 60 * 60 * 1000);
+  const end = new Date(now.getTime() + 60 * 60 * 1000);
+  const fmt = (d: Date) => `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+  const ongoing: ScheduleEvent = {
+    ...makeEvent('ongoing', 'Ongoing'),
+    date: toLocalIsoDate(now),
+    startTime: fmt(start),
+    endTime: fmt(end),
+    endTimeNextDay: toLocalIsoDate(end) !== toLocalIsoDate(now),
+  };
+  const { kept, prunedCount } = prunePastOneOffEvents([ongoing], now);
+  assert.equal(prunedCount, 0);
+  assert.deepEqual(kept, [ongoing]);
+});
+
+test('updateEvent can still update a wholly-past event (title-only edit path)', async (t) => {
+  // The public load prunes past one-offs, but the read-modify-write
+  // path must still find them — a title-only edit of a past event
+  // (R5-C6/S26) saves without rescheduling, and must not be refused
+  // here because the event was pruned from the display list.
+  patchStoreWith(t, [relativeEvent('past', -2)]);
+  assert.equal(await updateEvent('past', { title: 'Renamed past event' }), true);
+  const stored = await loadEvents();
+  assert.equal(stored.events.length, 0); // still pruned from the display list
+});
+
+test('a hung write does not stall later writes forever (S46)', async () => {
+  const started = Date.now();
+  const hung = runExclusive(() => new Promise<never>(() => {}));
+  await assert.rejects(hung, /timed out/i);
+  const elapsed = Date.now() - started;
+  assert.ok(elapsed >= WRITE_QUEUE_TIMEOUT_MS, `watchdog fired too early: ${elapsed}ms`);
+  assert.ok(elapsed < WRITE_QUEUE_TIMEOUT_MS + 5000, `watchdog fired too late: ${elapsed}ms`);
+  // The queue continues: a write after the hung one still runs.
+  assert.equal(await runExclusive(async () => 'after'), 'after');
 });

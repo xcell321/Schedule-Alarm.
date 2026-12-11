@@ -1,18 +1,23 @@
 import { useEffect, useRef, useState } from 'react';
-import { ActivityIndicator, Alert, AppState, Pressable, Text, View } from 'react-native';
+import { AccessibilityInfo, ActivityIndicator, Alert, AppState, BackHandler, Pressable, SafeAreaView, Text, View } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
 import * as Notifications from 'expo-notifications';
 import type { AlarmSetting, ScheduleEvent } from './src/lib/types';
-import { withAlarmToggled } from './src/lib/types';
-import { addEvent, deleteEvent, loadEvents, saveEvents, updateEvent } from './src/lib/storage';
+import { withAllAlarmsDisabled } from './src/lib/types';
+import { addEvent, deleteEvent, loadEvents, loadErrorCopy, saveEvents, updateEvent } from './src/lib/storage';
+import { createToggleGuard, nextRepeatState, nextToggleState, rollbackToggle, shouldRollbackToggle, toggleOutcomeNeedsAlert } from './src/lib/toggleChain';
 import {
   cancelEventAlarms,
   reconcileAlarms,
   requestAlarmPermissions,
-  scheduleEventAlarms,
+  rescheduleEventAlarms,
+  schedulingOutcomeCopy,
   type ScheduleOutcome,
 } from './src/lib/notifications';
-import { isPastEvent } from './src/lib/alarmTimes';
+import { deleteEventThenCancel, resolveSeedSave } from './src/lib/eventActions';
+import { loadLastOutcome } from './src/lib/outcomeLog';
+import { isDateTimeUnchanged } from './src/lib/validateEvent';
+import { isAlarmTimePast, isEventStartFuture, isPastEvent } from './src/lib/alarmTimes';
 import { seedEvents } from './src/data/seedEvents';
 import { colors } from './src/theme';
 import SplashScreen from './src/screens/SplashScreen';
@@ -28,24 +33,106 @@ type Screen =
   | { name: 'detail'; eventId: string }
   | { name: 'settings'; eventId: string };
 
-/** Latest scheduling outcome, shown on Home (Task 9); 'unknown' until
- * the first schedule attempt. */
-type AlarmStatus = 'ok' | 'denied' | 'failed' | 'unknown';
+/** Latest scheduling outcome, shown on every screen (C5/S25) via the
+ * status banner; null until the first schedule attempt. */
+type LastOutcome = ScheduleOutcome | null;
+
+/** How long the loading spinner may run before offering a retry (S60). */
+const LOADING_TIMEOUT_MS = 15_000;
+
+/** How long the save confirmation toast stays visible (S53). */
+const SAVE_NOTICE_MS = 3_000;
 
 export default function App() {
   const [screen, setScreen] = useState<Screen>({ name: 'splash' });
   const [events, setEvents] = useState<ScheduleEvent[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState(false);
-  const [alarmStatus, setAlarmStatus] = useState<AlarmStatus>('unknown');
+  /** Which load failure the error screen explains (S56): corrupt data
+   * vs a transient read failure. Null when there is no load error. */
+  const [loadStatus, setLoadStatus] = useState<'corrupt' | 'error' | null>(null);
+  const [lastOutcome, setLastOutcome] = useState<LastOutcome>(null);
+  /** True once the loading spinner has run past its timeout (S60). */
+  const [loadTimedOut, setLoadTimedOut] = useState(false);
+  /** Last successful save, shown as a confirmation toast (S53). */
+  const [saveNotice, setSaveNotice] = useState<string | null>(null);
   /** Rows dropped as corrupt by the last load (Task 13); 0 means none. */
   const [droppedCount, setDroppedCount] = useState(0);
+  /** S40: permission is asked once, lazily, at the first alarm creation. */
+  const permissionRequestedRef = useRef(false);
+  const saveNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  /** S53: shows the save confirmation for a few seconds, then clears it. */
+  const showSaveNotice = (message: string) => {
+    setSaveNotice(message);
+    if (saveNoticeTimerRef.current) clearTimeout(saveNoticeTimerRef.current);
+    saveNoticeTimerRef.current = setTimeout(() => setSaveNotice(null), SAVE_NOTICE_MS);
+  };
+
+  /** S40: asks for notification permission once, lazily — at the first
+   * alarm creation, never on cold start. `requestAlarmPermissions`
+   * never throws, so there is no try/catch around the call. */
+  const ensureAlarmPermission = async () => {
+    if (permissionRequestedRef.current) return;
+    permissionRequestedRef.current = true;
+    await requestAlarmPermissions();
+  };
+
+  // S60: while loading, a timer offers a retry path once the spinner
+  // has run past its timeout. Cleared automatically when loading ends.
+  useEffect(() => {
+    if (!loading) return;
+    const timer = setTimeout(() => setLoadTimedOut(true), LOADING_TIMEOUT_MS);
+    return () => clearTimeout(timer);
+  }, [loading]);
+
+  /** D8/W39: announce screen changes so a screen reader follows navigation. */
+  useEffect(() => {
+    const names: Record<Screen['name'], string> = {
+      splash: 'Splash screen',
+      home: 'Home screen',
+      upload: 'Add schedule screen',
+      detail: 'Event detail screen',
+      settings: 'Alarm settings screen',
+    };
+    AccessibilityInfo.announceForAccessibility(names[screen.name]);
+  }, [screen]);
+
+  // D6/W36: Android Back navigates Detail/Upload/Settings back instead
+  // of exiting the app. Screen-level handlers (Upload drafts, Detail
+  // edits) are registered after this one and run first — when one of
+  // them prompts "Discard changes?" and returns true, this one never runs.
+  useEffect(() => {
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (screen.name === 'detail' || screen.name === 'upload') {
+        setScreen({ name: 'home' });
+        return true;
+      }
+      if (screen.name === 'settings') {
+        setScreen({ name: 'detail', eventId: screen.eventId });
+        return true;
+      }
+      return false;
+    });
+    return () => sub.remove();
+  }, [screen]);
 
   // Latest events for the foreground listener, which is subscribed once.
   const eventsRef = useRef<ScheduleEvent[]>([]);
   useEffect(() => {
     eventsRef.current = events;
   }, [events]);
+
+  /** Sets the events state and the `eventsRef` mirror together, so the
+   * toggle chain (which reads the ref inside its link) always sees the
+   * latest state — a functional update here is what makes two fast taps
+   * on different alarms compose instead of overwriting each other (W17).
+   * The effect above stays as a safety net and converges to the same value. */
+  const setEventsLatest = (next: ScheduleEvent[] | ((prev: ScheduleEvent[]) => ScheduleEvent[])) => {
+    const resolved = typeof next === 'function' ? next(eventsRef.current) : next;
+    eventsRef.current = resolved;
+    setEvents(resolved);
+  };
 
   /** Serializes toggle invocations only (R3-W1): a fast double-tap must
    * persist + reschedule in tap order, or two concurrent reschedules
@@ -55,6 +142,12 @@ export default function App() {
    * using their own queues internally. Each link absorbs the previous
    * link's rejection so one failure never poisons later toggles. */
   const toggleChainRef = useRef<Promise<void>>(Promise.resolve());
+  /** Same-frame double-tap guard (S23): one in-flight toggle per alarm. */
+  const toggleGuardRef = useRef(createToggleGuard());
+  /** D3/S63: repeat days remembered when Repeats is turned off, so
+   * turning it back on restores the event's own days instead of
+   * inventing Mon & Wed. */
+  const repeatMemoryRef = useRef(new Map<string, number[]>());
 
   // True while the last load failed, so a foreground re-sync never
   // reconciles with the empty list of a failed load and wipes the OS
@@ -67,11 +160,15 @@ export default function App() {
   const bootstrap = async () => {
     setLoading(true);
     setLoadError(false);
+    setLoadStatus(null);
+    setLoadTimedOut(false);
     loadErrorRef.current = false;
-    try {
-      await requestAlarmPermissions();
-    } catch {
-      // Permissions can be re-requested from Home > More.
+    // R5-E2 (S10): restore the last scheduling outcome first, so a
+    // dismissed 'failed' still leaves a record on screen — the fresh
+    // reconcile below overwrites it once it runs.
+    const restoredOutcome = await loadLastOutcome();
+    if (restoredOutcome !== null) {
+      setLastOutcome(restoredOutcome);
     }
     let loaded: ScheduleEvent[];
     try {
@@ -79,28 +176,40 @@ export default function App() {
       setDroppedCount(result.droppedCount);
       if (result.status === 'error' || result.status === 'corrupt') {
         setLoadError(true);
+        setLoadStatus(result.status);
         loadErrorRef.current = true;
         setLoading(false);
         return;
       }
       if (result.status === 'empty') {
         const seeds = await seedEvents();
-        await saveEvents(seeds);
-        loaded = seeds;
+        // W29: the seeds count as loaded only when the seed write
+        // actually succeeded — otherwise show the load-error state
+        // instead of presenting unsaved seeds as the user's schedule.
+        const loadedSeeds = resolveSeedSave(seeds, await saveEvents(seeds));
+        if (loadedSeeds === null) {
+          setLoadError(true);
+          setLoadStatus('error');
+          loadErrorRef.current = true;
+          setLoading(false);
+          return;
+        }
+        loaded = loadedSeeds;
       } else {
         loaded = result.events;
       }
     } catch {
       // A failed load must never seed over the user's data (B5).
       setLoadError(true);
+      setLoadStatus('error');
       loadErrorRef.current = true;
       setLoading(false);
       return;
     }
-    setEvents(loaded);
+    setEventsLatest(loaded);
     try {
       const outcome = await reconcileAlarms(loaded);
-      setAlarmStatus(outcome.status);
+      setLastOutcome(outcome);
     } catch {
       // reconcileAlarms reports failures as an outcome, never throws;
       // this only guards the spinner against an unexpected throw.
@@ -129,7 +238,7 @@ export default function App() {
         void (async () => {
           try {
             const outcome = await reconcileAlarms(eventsRef.current);
-            setAlarmStatus(outcome.status);
+            setLastOutcome(outcome);
           } catch {
             // reconcileAlarms reports failures as an outcome, never throws;
             // this only guards against an unexpected throw.
@@ -137,36 +246,34 @@ export default function App() {
         })();
       }
     });
-    return () => subscription.remove();
+    return () => {
+      subscription.remove();
+      if (saveNoticeTimerRef.current) clearTimeout(saveNoticeTimerRef.current);
+    };
   }, []);
 
   /** Records the latest scheduling outcome and tells the user when the
-   * alarm is not actually set (B3). One place owns the message. */
-  const reportSchedulingOutcome = (outcome: ScheduleOutcome) => {
-    setAlarmStatus(outcome.status);
-    if (outcome.status === 'denied') {
-      Alert.alert(
-        'Alarm not set',
-        'Alarm not set — notifications are denied. Turn them on in Settings, then try again.',
-      );
-    } else if (outcome.status === 'failed') {
-      Alert.alert('Alarm not set', 'Alarm could not be scheduled — try again.');
-    }
+   * alarm is not actually set (B3). One place owns the message
+   * (`schedulingOutcomeCopy`) — the Alert and the status banner say
+   * the same true thing. `silent` skips the Alert (a toggle-OFF never
+   * alerts, S65); the banner still updates. */
+  const reportSchedulingOutcome = (outcome: ScheduleOutcome, opts?: { silent?: boolean }) => {
+    setLastOutcome(outcome);
+    if (opts?.silent) return;
+    const copy = schedulingOutcomeCopy(outcome);
+    if (copy) Alert.alert(copy.title, copy.message);
   };
 
   /** After any change: cancel the event's old alarms, then schedule the new ones.
+   * Atomic (R5-A6/W22): one queue entry covers cancel + schedule, so no
+   * second reschedule can interleave between them and orphan ids.
    * Returns the scheduling outcome so callers can tell the user when the
    * alarm is not actually set (B3). */
   const reschedule = async (event: ScheduleEvent): Promise<ScheduleOutcome> => {
     try {
-      await cancelEventAlarms(event);
+      return await rescheduleEventAlarms(event);
     } catch {
-      // No alarms scheduled yet — safe to ignore.
-    }
-    try {
-      return await scheduleEventAlarms(event);
-    } catch {
-      // scheduleEventAlarms reports failures as an outcome, never throws;
+      // rescheduleEventAlarms reports failures as an outcome, never throws;
       // this only guards against an unexpected throw.
       return { status: 'failed', scheduled: 0, skippedPast: 0 };
     }
@@ -176,79 +283,184 @@ export default function App() {
    * already passed (nothing saved, the draft stays on Upload); true
    * once saved — then always navigates to Detail, even when the alarm
    * is not set, so Detail (toggle + reconcile) is the retry path
-   * (R3-W16). */
+   * (R3-W16). S27: an event whose start is still ahead but whose ring
+   * times have all passed saves as a record — alarms off, no refusal,
+   * no reschedule (there is nothing left to ring). */
   const handleSaveNew = async (event: ScheduleEvent): Promise<boolean> => {
-    if (isPastEvent(event)) {
+    const recordOnly = isPastEvent(event) && isEventStartFuture(event);
+    if (isPastEvent(event) && !recordOnly) {
       Alert.alert('This event already passed — pick a future date or time.');
       return false;
     }
-    const saved = await addEvent(event);
+    const toSave = recordOnly ? withAllAlarmsDisabled(event) : event;
+    const saved = await addEvent(toSave);
     if (!saved) {
       Alert.alert("Couldn't save", "Couldn't save — try again.");
       return false;
     }
-    setEvents((prev) => [...prev, event]);
-    const outcome = await reschedule(event);
-    reportSchedulingOutcome(outcome);
-    setScreen({ name: 'detail', eventId: event.id });
+    setEventsLatest((prev) => [...prev, toSave]);
+    if (!recordOnly) {
+      // S40: the first alarm creation is when permission is asked —
+      // lazily, once per session, never on cold start.
+      if (toSave.alarms.some((a) => a.enabled)) await ensureAlarmPermission();
+      const outcome = await reschedule(toSave);
+      reportSchedulingOutcome(outcome);
+    }
+    showSaveNotice(`Saved “${toSave.title}”`);
+    setScreen({ name: 'detail', eventId: toSave.id });
     return true;
   };
 
   /** Returns true when the event was saved; false leaves the UI unchanged.
    * A past event is refused (nothing saved) — move its date/time to the
-   * future first, or delete it. */
+   * future first, or delete it. Two exceptions (S26/S27): a title-only
+   * edit of a past event saves without rescheduling, and a future-start
+   * event whose ring times all passed saves as a record, alarms off. */
   const handleUpdate = async (event: ScheduleEvent): Promise<boolean> => {
+    const original = eventsRef.current.find((e) => e.id === event.id);
+    const dateTimeUnchanged = original !== undefined && isDateTimeUnchanged(original, event);
+    let toSave = event;
+    let skipReschedule = false;
     if (isPastEvent(event)) {
-      Alert.alert('This event already passed — pick a future date or time.');
-      return false;
+      if (dateTimeUnchanged) {
+        // Title-only edit of a past event: save it, do not reschedule —
+        // there is nothing left to ring, and the edit must not be refused.
+        skipReschedule = true;
+      } else if (isEventStartFuture(event)) {
+        toSave = withAllAlarmsDisabled(event);
+        skipReschedule = true;
+      } else {
+        Alert.alert('This event already passed — pick a future date or time.');
+        return false;
+      }
     }
-    const saved = await updateEvent(event.id, event);
+    const saved = await updateEvent(toSave.id, toSave);
     if (!saved) {
       Alert.alert("Couldn't save", "Couldn't save — try again.");
       return false;
     }
-    setEvents((prev) => prev.map((e) => (e.id === event.id ? event : e)));
-    reportSchedulingOutcome(await reschedule(event));
+    setEventsLatest((prev) => prev.map((e) => (e.id === toSave.id ? toSave : e)));
+    if (!skipReschedule) {
+      reportSchedulingOutcome(await reschedule(toSave));
+    }
     return true;
   };
 
+  /** W30: the event is deleted from storage first; its alarms are
+   * cancelled only after the delete returns true — a failed delete
+   * leaves the alarms intact. */
   const handleDelete = async (event: ScheduleEvent) => {
-    try {
-      await cancelEventAlarms(event);
-    } catch {
-      // Nothing scheduled — safe to ignore.
-    }
-    const deleted = await deleteEvent(event.id);
+    const deleted = await deleteEventThenCancel(event, { deleteEvent, cancelEventAlarms });
     if (!deleted) {
       Alert.alert("Couldn't save", "Couldn't save — try again.");
       return;
     }
-    setEvents((prev) => prev.filter((e) => e.id !== event.id));
+    setEventsLatest((prev) => prev.filter((e) => e.id !== event.id));
     setScreen({ name: 'home' });
   };
 
   /** Toggles one alarm to exactly the `next` value the Toggle computed
    * from its rendered state — never a re-derived flip from a possibly
-   * stale closure, so ON→OFF→ON ends ON. The UI updates optimistically
-   * (synchronously, before the first await) so a second tap reads fresh
-   * rendered state; persist + reschedule then run in tap order on the
-   * toggle chain. On persist failure the event rolls back to its
-   * pre-toggle snapshot. */
+   * stale closure, so ON→OFF→ON ends ON. The optimistic update is
+   * functional from the latest state (W17), so two fast taps on
+   * different alarms both land; a same-frame double-tap of one alarm
+   * is dropped by the guard (S23); persist + reschedule then run in
+   * tap order on the toggle chain. On persist failure only this alarm
+   * rolls back to its pre-toggle value (S24) — a second toggle that
+   * already landed survives. An unknown alarmId is a no-op (S31). */
   const handleToggleAlarm = async (event: ScheduleEvent, alarm: AlarmSetting, next: boolean) => {
-    const updated = withAlarmToggled(event, alarm.id, next);
-    if (next === true && isPastEvent(updated)) {
-      Alert.alert('This event already passed — pick a future date or time.');
+    const { known } = nextToggleState(event, alarm.id, next);
+    if (!known) return;
+    if (!toggleGuardRef.current.claim(alarm.id, next)) return;
+    // S5: the gate is alarm-level — this alarm's own ring time decides.
+    // S14: the refusal carries a fix action that opens the event for editing.
+    if (next === true && isAlarmTimePast(event, alarm)) {
+      toggleGuardRef.current.release(alarm.id);
+      Alert.alert('This alarm time already passed', 'The alarm would ring in the past — move the event to a future date or time.', [
+        { text: 'Edit event', onPress: () => setScreen({ name: 'detail', eventId: event.id }) },
+        { text: 'OK', style: 'cancel' },
+      ]);
       return;
     }
-    setEvents((prev) => prev.map((e) => (e.id === event.id ? updated : e)));
+    setEventsLatest((prev) => prev.map((e) => (e.id === event.id ? nextToggleState(e, alarm.id, next).event : e)));
     toggleChainRef.current = toggleChainRef.current.catch(() => undefined).then(async () => {
-      const saved = await updateEvent(updated.id, updated);
-      if (!saved) {
-        setEvents((prev) => prev.map((e) => (e.id === event.id ? event : e)));
-        Alert.alert("Couldn't save", "Couldn't save — try again.");
-        return;
+      try {
+        const latest = eventsRef.current.find((e) => e.id === event.id) ?? event;
+        const target = nextToggleState(latest, alarm.id, next).event;
+        const saved = await updateEvent(target.id, target);
+        if (!saved) {
+          setEventsLatest((prev) =>
+            prev.map((e) => (e.id === event.id ? rollbackToggle(e, alarm.id, alarm.enabled) : e)),
+          );
+          Alert.alert("Couldn't save", "Couldn't save — try again.");
+          return;
+        }
+        const outcome = await reschedule(target);
+        // W33: a denied or failed schedule rolls the toggle back too —
+        // not only a persist failure — and the rollback is persisted,
+        // so the UI, storage, and chip agree the alarm is OFF.
+        if (shouldRollbackToggle(outcome, next)) {
+          const rolledBack = rollbackToggle(target, alarm.id, alarm.enabled);
+          setEventsLatest((prev) =>
+            prev.map((e) => (e.id === event.id ? rollbackToggle(e, alarm.id, alarm.enabled) : e)),
+          );
+          await updateEvent(event.id, rolledBack);
+        }
+        // S65: turning an alarm OFF never raises an alert.
+        reportSchedulingOutcome(outcome, { silent: !toggleOutcomeNeedsAlert(next, outcome) });
+      } finally {
+        toggleGuardRef.current.release(alarm.id);
       }
-      reportSchedulingOutcome(await reschedule(updated));
+    });
+    await toggleChainRef.current.catch(() => undefined);
+  };
+
+  /** Detail Repeats toggle (W9): routed through the same serialisation
+   * chain as `handleToggleAlarm` — never a direct `handleUpdate` call,
+   * so a fast double-tap cannot interleave two cancel+schedule pairs
+   * and orphan ids. The guard drops a same-frame duplicate tap; on
+   * persist failure the repeat days roll back to their previous value. */
+  const handleToggleRepeat = async (event: ScheduleEvent, next: boolean) => {
+    const key = `repeat:${event.id}`;
+    if (!toggleGuardRef.current.claim(key, next)) return;
+    // D3/S63: turning off remembers the days; turning on restores them.
+    const current = eventsRef.current.find((e) => e.id === event.id) ?? event;
+    if (!next && current.repeatWeekdays.length > 0) {
+      repeatMemoryRef.current.set(event.id, current.repeatWeekdays);
+    }
+    const preserved = next ? (repeatMemoryRef.current.get(event.id) ?? []) : [];
+    setEventsLatest((prev) =>
+      prev.map((e) => (e.id === event.id ? nextRepeatState(e, next, preserved).event : e)),
+    );
+    toggleChainRef.current = toggleChainRef.current.catch(() => undefined).then(async () => {
+      try {
+        const latest = eventsRef.current.find((e) => e.id === event.id) ?? event;
+        const target = nextRepeatState(latest, next, preserved).event;
+        const saved = await updateEvent(target.id, target);
+        if (!saved) {
+          setEventsLatest((prev) =>
+            prev.map((e) =>
+              e.id === event.id ? { ...e, repeatWeekdays: event.repeatWeekdays } : e,
+            ),
+          );
+          Alert.alert("Couldn't save", "Couldn't save — try again.");
+          return;
+        }
+        const outcome = await reschedule(target);
+        // W33: a denied or failed schedule rolls the repeat toggle
+        // back too — turning Repeats ON must not claim success the OS
+        // did not grant. Turning it OFF never rolls back (S65).
+        if (shouldRollbackToggle(outcome, next)) {
+          const rolledBack = { ...target, repeatWeekdays: event.repeatWeekdays };
+          setEventsLatest((prev) =>
+            prev.map((e) => (e.id === event.id ? { ...e, repeatWeekdays: event.repeatWeekdays } : e)),
+          );
+          await updateEvent(event.id, rolledBack);
+        }
+        reportSchedulingOutcome(outcome, { silent: !toggleOutcomeNeedsAlert(next, outcome) });
+      } finally {
+        toggleGuardRef.current.release(key);
+      }
     });
     await toggleChainRef.current.catch(() => undefined);
   };
@@ -261,15 +473,60 @@ export default function App() {
   return (
     <View style={{ flex: 1, backgroundColor: screen.name === 'splash' ? colors.navy : colors.bg }}>
       <StatusBar style={screen.name === 'splash' ? 'light' : 'dark'} />
+      {/* S53: save confirmation toast, shown before navigating to Detail. */}
+      {saveNotice && (
+        <View
+          style={{
+            position: 'absolute',
+            top: 48,
+            left: 24,
+            right: 24,
+            zIndex: 10,
+            backgroundColor: colors.navy,
+            borderRadius: 24,
+            paddingVertical: 12,
+            paddingHorizontal: 16,
+            alignItems: 'center',
+          }}
+        >
+          <Text style={{ color: colors.white, fontSize: 14, fontWeight: '600' }}>✓ {saveNotice}</Text>
+        </View>
+      )}
       {loading && screen.name !== 'splash' ? (
-        <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center' }}>
+        <SafeAreaView style={{ flex: 1, alignItems: 'center', justifyContent: 'center' }}>
           <ActivityIndicator size="large" color={colors.navy} />
           <Text style={{ marginTop: 12, color: colors.muted }}>Loading your schedules…</Text>
-        </View>
+          {/* S60: after the timeout the spinner offers a retry instead of spinning forever. */}
+          {loadTimedOut && (
+            <>
+              <Text style={{ marginTop: 12, color: colors.muted, textAlign: 'center', paddingHorizontal: 24 }}>
+                Still loading — this is taking longer than usual.
+              </Text>
+              <Pressable
+                onPress={() => void bootstrap()}
+                style={{
+                  marginTop: 24,
+                  height: 48,
+                  paddingHorizontal: 32,
+                  borderRadius: 24,
+                  backgroundColor: colors.navy,
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                }}
+              >
+                <Text style={{ fontSize: 16, fontWeight: '700', color: colors.white }}>Retry</Text>
+              </Pressable>
+            </>
+          )}
+        </SafeAreaView>
       ) : loadError ? (
-        <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', padding: 24 }}>
+        <SafeAreaView style={{ flex: 1, alignItems: 'center', justifyContent: 'center', padding: 24 }}>
           <Text style={{ fontSize: 18, fontWeight: '700', color: colors.ink, textAlign: 'center' }}>
-            {"Couldn't load your schedules — nothing was changed"}
+            {loadErrorCopy(loadStatus ?? 'error').title}
+          </Text>
+          {/* S56: corrupt data and a transient read failure say different things. */}
+          <Text style={{ fontSize: 14, color: colors.muted, textAlign: 'center', marginTop: 8 }}>
+            {loadErrorCopy(loadStatus ?? 'error').message}
           </Text>
           <Pressable
             onPress={() => void bootstrap()}
@@ -285,13 +542,13 @@ export default function App() {
           >
             <Text style={{ fontSize: 16, fontWeight: '700', color: colors.white }}>Retry</Text>
           </Pressable>
-        </View>
+        </SafeAreaView>
       ) : screen.name === 'splash' ? (
         <SplashScreen onDone={() => setScreen({ name: 'home' })} />
       ) : screen.name === 'home' ? (
         <HomeScreen
           events={events}
-          alarmStatus={alarmStatus}
+          scheduleOutcome={lastOutcome}
           droppedCount={droppedCount}
           onOpenEvent={(event) => setScreen({ name: 'detail', eventId: event.id })}
           onAdd={() => setScreen({ name: 'upload' })}
@@ -299,7 +556,11 @@ export default function App() {
           onRequestPermissions={() => requestAlarmPermissions().catch(() => undefined)}
         />
       ) : screen.name === 'upload' ? (
-        <UploadScreen onBack={() => setScreen({ name: 'home' })} onSave={handleSaveNew} />
+        <UploadScreen
+          onBack={() => setScreen({ name: 'home' })}
+          onSave={handleSaveNew}
+          scheduleOutcome={lastOutcome}
+        />
       ) : screen.name === 'detail' && currentEvent ? (
         <EventDetailScreen
           event={currentEvent}
@@ -308,6 +569,8 @@ export default function App() {
           onDelete={handleDelete}
           onOpenSettings={(event) => setScreen({ name: 'settings', eventId: event.id })}
           onToggleAlarm={handleToggleAlarm}
+          onToggleRepeat={handleToggleRepeat}
+          scheduleOutcome={lastOutcome}
         />
       ) : screen.name === 'settings' && currentEvent ? (
         <AlarmSettingsScreen
@@ -318,11 +581,12 @@ export default function App() {
               setScreen({ name: 'detail', eventId: event.id });
             }
           }}
+          scheduleOutcome={lastOutcome}
         />
       ) : (
         <HomeScreen
           events={events}
-          alarmStatus={alarmStatus}
+          scheduleOutcome={lastOutcome}
           droppedCount={droppedCount}
           onOpenEvent={(event) => setScreen({ name: 'detail', eventId: event.id })}
           onAdd={() => setScreen({ name: 'upload' })}

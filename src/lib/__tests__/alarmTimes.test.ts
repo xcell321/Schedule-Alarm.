@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { computeAlarmTimes, isPastEvent, occursOn } from '../alarmTimes';
+import { computeAlarmTimes, isAlarmTimePast, isPastEvent, occursOn } from '../alarmTimes';
 import { addDaysIso, toLocalIsoDate } from '../dates';
 import { alarmLabel, newAlarm } from '../types';
 import type { ScheduleEvent } from '../types';
@@ -163,4 +163,23 @@ test('isPastEvent: event with all alarms disabled is not past (off, not late)', 
   disabled.enabled = false;
   const event = makeEvent({ date: addDaysIso(pastTodayIso, -1), alarms: [disabled] });
   assert.equal(isPastEvent(event, pastNow), false);
+});
+
+// S5 (C5): the toggle gate is alarm-level, not event-level — with one
+// past and one future alarm time on the same event, the past one is
+// refused while the future one is allowed.
+test('alarm-level gate blocks a past ring-time alarm but allows a future one', () => {
+  const now = new Date();
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 7, 0);
+  const todayIso = toLocalIsoDate(today);
+  const pastAlarm = newAlarm(120); // rings 06:00 — past at 07:00
+  const futureAlarm = newAlarm(0); // rings 08:00 — still ahead at 07:00
+  const event = makeEvent({
+    date: todayIso,
+    startTime: '08:00',
+    endTime: '09:00',
+    alarms: [pastAlarm, futureAlarm],
+  });
+  assert.equal(isAlarmTimePast(event, pastAlarm, today), true);
+  assert.equal(isAlarmTimePast(event, futureAlarm, today), false);
 });
