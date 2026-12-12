@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { deleteEventThenCancel, resolveSeedSave } from '../eventActions';
+import { deleteEventThenCancel, resolveSeedSave, shouldRollbackSave } from '../eventActions';
+import type { ScheduleOutcome } from '../notifications';
 import { newAlarm } from '../types';
 import type { ScheduleEvent } from '../types';
 
@@ -55,4 +56,16 @@ test('seed save failure is reported', () => {
   const seeds = [makeEvent()];
   assert.equal(resolveSeedSave(seeds, false), null);
   assert.deepEqual(resolveSeedSave(seeds, true), seeds);
+});
+
+// W7 (R6): a save whose scheduling failed or was denied must roll
+// back to alarms OFF instead of claiming success — only a clean
+// schedule keeps the saved alarms.
+test('failed or denied scheduling rolls back the save', () => {
+  const failed: ScheduleOutcome = { status: 'failed', scheduled: 0, skippedPast: 0 };
+  const denied: ScheduleOutcome = { status: 'denied', scheduled: 0, skippedPast: 0 };
+  const ok: ScheduleOutcome = { status: 'ok', scheduled: 1, skippedPast: 0 };
+  assert.equal(shouldRollbackSave(failed), true);
+  assert.equal(shouldRollbackSave(denied), true);
+  assert.equal(shouldRollbackSave(ok), false);
 });

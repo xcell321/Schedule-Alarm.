@@ -4,7 +4,7 @@
 // requires. Device check in T1 covers the runtime half.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { createSaveGuard, detailFormIsDirty, formFieldsFromEvent } from '../detailForm';
@@ -14,7 +14,7 @@ import { contrastRatio } from '../contrast';
 import { greetingForHour, greetingForNow } from '../greeting';
 import { cycleSnoozeMinutes, disableSnooze, enableSnooze } from '../snooze';
 import { fieldErrors } from '../validateEvent';
-import { colors } from '../../theme';
+import { colors, WEEKDAYS_FULL } from '../../theme';
 import { addDaysIso, toLocalIsoDate } from '../dates';
 import { newAlarm } from '../types';
 import type { ScheduleEvent } from '../types';
@@ -321,7 +321,6 @@ test('D9: the greeting follows the time of day', () => {
 });
 
 test('D9: no text under 13px remains in src or App.tsx', () => {
-  const { readdirSync, statSync } = require('node:fs') as typeof import('node:fs');
   const walk = (dir: string): string[] =>
     readdirSync(dir).flatMap((entry) => {
       const full = join(dir, entry);
@@ -439,7 +438,7 @@ test('D12: empty Upcoming hides its header, banners sit above the day list, and 
 
 test('D12: drafts have stable keys, a per-draft discard, and a ref-based save guard', () => {
   const src = read('src/screens/UploadScreen.tsx');
-  assert.match(src, /id: string;\n  title: string;/, 'Draft carries a stable id');
+  assert.match(src, /id: string;\n {2}title: string;/, 'Draft carries a stable id');
   assert.match(src, /key=\{d\.id\}/, 'draft rows are keyed by the stable draft id, not index');
   assert.match(src, /Discard this draft/, 'each draft has its own discard action');
   assert.match(src, /savingRef = useRef\(false\)/, 'the in-flight guard is ref-based');
@@ -482,4 +481,62 @@ test('D13: Upload, Detail, and Settings show errors inline and chain the keyboar
   assert.match(detail, /keyboardShouldPersistTaps/, 'Detail ScrollView keeps taps while the keyboard is up');
   const settings = read('src/screens/AlarmSettingsScreen.tsx');
   assert.match(settings, /customError/, 'Settings shows the custom-minutes error inline');
+});
+
+// --- R6 W12: repeat day chips get labels and a non-colour selected state ---
+
+test('R6 W12: repeat day chips are labelled checkboxes with a checkmark when selected', () => {
+  assert.deepEqual(WEEKDAYS_FULL, [
+    'Sunday',
+    'Monday',
+    'Tuesday',
+    'Wednesday',
+    'Thursday',
+    'Friday',
+    'Saturday',
+  ]);
+  const detail = read('src/screens/EventDetailScreen.tsx');
+  const chips = detail.slice(detail.indexOf('WEEKDAYS_SHORT.map'));
+  assert.ok(
+    chips.includes('accessibilityLabel={`Repeat on ${WEEKDAYS_FULL[day]}`}'),
+    'each chip is labelled with its full weekday name',
+  );
+  assert.ok(chips.includes('accessibilityRole="checkbox"'), 'each chip is a checkbox');
+  assert.ok(chips.includes('accessibilityState={{checked: on}}'), 'each chip reports its checked state');
+  assert.ok(chips.includes('✓ '), 'a selected chip shows a checkmark, not colour alone');
+});
+
+// --- R6 W11: Alarm Settings Back warns before discarding edits ---
+
+test('R6 W11: Settings Back prompts only when the alarms are dirty', () => {
+  const src = read('src/screens/AlarmSettingsScreen.tsx');
+  assert.ok(
+    src.includes('const isDirty = JSON.stringify(alarms) !== JSON.stringify(event.alarms)'),
+    'dirtiness compares the current alarms to the event alarms',
+  );
+  assert.ok(
+    src.includes("Alert.alert('Discard changes?', 'Your unsaved alarm changes will be lost.',"),
+    'a dirty Back shows the discard prompt',
+  );
+  assert.ok(
+    src.includes("{ text: 'Cancel', style: 'cancel' }"),
+    'Cancel keeps the edit',
+  );
+  assert.ok(
+    src.includes("{ text: 'Discard', style: 'destructive', onPress: onBack }"),
+    'Discard calls onBack',
+  );
+  assert.ok(
+    src.includes('if (!isDirty)'),
+    'a clean Back calls onBack directly instead of prompting',
+  );
+  assert.ok(
+    src.includes('onPress={handleBack}'),
+    'the Back button uses the dirty-aware handler',
+  );
+  assert.doesNotMatch(
+    src,
+    /<Pressable onPress=\{onBack\} hitSlop=\{12\}/,
+    'Back no longer calls onBack unconditionally',
+  );
 });

@@ -183,6 +183,9 @@ export default function UploadScreen({ onBack, onSave, scheduleOutcome }: Props)
       startTime: draft.startTime,
       endTime: draft.endTime,
       endTimeNextDay: draft.endTimeNextDay,
+      // R6 W1: the past check needs the repeat days — without them a
+      // repeating event whose next occurrence is future is refused.
+      repeatWeekdays: draft.repeatWeekdays,
     });
     if (Object.keys(errors).length > 0) {
       setDraftErrors((prev) => ({ ...prev, [draft.id]: errors }));

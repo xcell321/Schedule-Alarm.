@@ -3,7 +3,7 @@ import { AppState, Platform, Pressable, SafeAreaView, ScrollView, Text, View } f
 import * as Linking from 'expo-linking';
 import type { AlarmSetting, ScheduleEvent } from '../lib/types';
 import type { ScheduleOutcome } from '../lib/notifications';
-import { formatDateLong, formatTime12h } from '../lib/parseSchedule';
+import { formatDateLong } from '../lib/parseSchedule';
 import { computeUpcoming, occursOn, ringTimeDisplay } from '../lib/alarmTimes';
 import { addDaysIso, monthGridFor, toLocalIsoDate, weekDates } from '../lib/dates';
 import BottomNav, { type NavTab } from '../components/BottomNav';
@@ -11,7 +11,7 @@ import EventCard from '../components/EventCard';
 import Logo from '../components/Logo';
 import SchedulingStatusBanner from '../components/SchedulingStatusBanner';
 import Toggle from '../components/Toggle';
-import { colors, hhmm, radius, shadow, spacing } from '../theme';
+import { colors, radius, shadow, spacing } from '../theme';
 import { greetingForNow } from '../lib/greeting';
 
 // Monday-first weekday labels for the week strip (weekDates is Monday-first).

@@ -10,9 +10,9 @@ type Props = {
   disabled?: boolean;
 };
 
-/** 48x28 switch — navy when on, light grey when off (Figma toggle).
- * The knob slides on an Animated value (S18), never an instant
- * alignSelf jump. */
+/** 48x28 switch — navy when on, mid-grey when off (the track meets the
+ * 3:1 non-text minimum, R6 W13). The knob slides on an Animated value
+ * (S18), never an instant alignSelf jump. */
 export default function Toggle({ value, onChange, label, disabled = false }: Props) {
   const translateX = useRef(new Animated.Value(value ? 20 : 0)).current;
 

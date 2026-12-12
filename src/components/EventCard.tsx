@@ -1,5 +1,5 @@
 import { Pressable, Text, View } from 'react-native';
-import type { AlarmSetting, ScheduleEvent } from '../lib/types';
+import type { ScheduleEvent } from '../lib/types';
 import { formatTime12h } from '../lib/parseSchedule';
 import { eventAlarmChip, ringTimeDisplay } from '../lib/alarmTimes';
 import { colors, offsetShort, radius, shadow } from '../theme';

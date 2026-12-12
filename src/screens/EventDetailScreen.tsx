@@ -5,7 +5,7 @@ import type { ScheduleOutcome } from '../lib/notifications';
 import { detailFormIsDirty, formFieldsFromEvent } from '../lib/detailForm';
 import { alarmLabel, RINGTONES } from '../lib/types';
 import { MS_PER_MINUTE } from '../lib/constants';
-import { fieldErrors, type EventField } from '../lib/validateEvent';
+import { fieldErrors, deriveEndTimeNextDay, type EventField } from '../lib/validateEvent';
 import { alarmTimeDisplay } from '../lib/alarmTimes';
 import { toLocalIsoDate } from '../lib/dates';
 import { formatDateLong, formatTime12h } from '../lib/parseSchedule';
@@ -13,7 +13,7 @@ import { clockLinkFor, openClockLink } from '../lib/clockLink';
 import PrimaryButton from '../components/PrimaryButton';
 import SchedulingStatusBanner from '../components/SchedulingStatusBanner';
 import Toggle from '../components/Toggle';
-import { colors, radius, repeatLabel, shadow, spacing, subtractMinutes, WEEKDAYS_SHORT } from '../theme';
+import { colors, radius, repeatLabel, shadow, spacing, WEEKDAYS_FULL, WEEKDAYS_SHORT } from '../theme';
 
 type Props = {
   event: ScheduleEvent;
@@ -111,10 +111,14 @@ export default function EventDetailScreen({ event, onBack, onUpdate, onDelete, o
 
   const saveEdit = async () => {
     if (saving) return;
+    // R6 W8: the late-night flag is derived from the edited times on
+    // every save, never carried from the original event — a stale flag
+    // from the stored event must not ride along.
+    const endTimeNextDay = deriveEndTimeNextDay(startTime, endTime);
     // S26: the past-date check knows the stored date/time, so a
-    // title-only edit of a past event is allowed; the next-day flag is
-    // carried through, so editing a saved late-night event is not
-    // refused by its wrapping end time (Phase B residual).
+    // title-only edit of a past event is allowed; the derived flag
+    // keeps a saved late-night event from being refused by its
+    // wrapping end time (Phase B residual).
     // D13/W46: every error renders inline next to its field; the
     // Alert survives only as a fallback for an unmappable error.
     const errors = fieldErrors(
@@ -123,7 +127,7 @@ export default function EventDetailScreen({ event, onBack, onUpdate, onDelete, o
         date,
         startTime,
         endTime,
-        endTimeNextDay: event.endTimeNextDay,
+        endTimeNextDay,
         // S37: the location and repeat days the form holds are validated
         // too — a bad day or an over-long location must not save.
         location,
@@ -145,7 +149,9 @@ export default function EventDetailScreen({ event, onBack, onUpdate, onDelete, o
     setFormErrors({});
     setSaving(true);
     try {
-      const ok = await onUpdate({ ...event, title: title.trim(), date, startTime, endTime, location: location.trim(), repeatWeekdays: repeatDays });
+      // The derived flag is set AFTER the spread so the stale flag
+      // from the stored event cannot ride along.
+      const ok = await onUpdate({ ...event, title: title.trim(), date, startTime, endTime, endTimeNextDay, location: location.trim(), repeatWeekdays: repeatDays });
       if (ok) setEditing(false);
     } finally {
       setSaving(false);
@@ -321,6 +327,9 @@ export default function EventDetailScreen({ event, onBack, onUpdate, onDelete, o
                   <Pressable
                     key={name}
                     onPress={() => toggleRepeat(day)}
+                    accessibilityLabel={`Repeat on ${WEEKDAYS_FULL[day]}`}
+                    accessibilityRole="checkbox"
+                    accessibilityState={{checked: on}}
                     style={{
                       minWidth: 48,
                       height: 48,
@@ -336,7 +345,7 @@ export default function EventDetailScreen({ event, onBack, onUpdate, onDelete, o
                     }}
                   >
                     <Text style={{ fontSize: 13, fontWeight: '600', color: on ? colors.white : colors.ink }}>
-                      {name}
+                      {on ? '✓ ' : ''}{name}
                     </Text>
                   </Pressable>
                 );

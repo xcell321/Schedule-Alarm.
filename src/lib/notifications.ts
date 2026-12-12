@@ -265,20 +265,6 @@ async function writeIdMap(map: EventNotificationIds): Promise<boolean> {
   }
 }
 
-/** Records one event's notification ids through the shared write queue.
- * Returns false when the map is unreadable (R5-A5) — writing a
- * single-entry map over a corrupt record would orphan every live alarm
- * the record used to cover — so the caller reports, never overwrites. */
-async function recordEventIds(eventId: string, ids: string[]): Promise<boolean> {
-  return runExclusive(async () => {
-    const read = await readIdMap();
-    if (read.status === 'unreadable') return false;
-    const map = read.map;
-    map[eventId] = ids;
-    return writeIdMap(map);
-  });
-}
-
 async function ensureAlarmChannel(native: NativeModules): Promise<boolean> {
   if (native.Platform.OS !== 'android') return true;
   try {
@@ -355,6 +341,10 @@ export type ScheduleOutcome = {
   /** The permission check itself threw (R5-A8/S68): transient, not a
    * denial — retry instead of sending the user to Settings. */
   permissionTransient?: boolean;
+  /** The stored id-map was unreadable (R6-W5): the single-event path
+   * failed truthfully instead of cancelling all OS alarms — only a
+   * reconcile heals that way. */
+  idMapUnreadable?: boolean;
 };
 
 /**
@@ -479,6 +469,9 @@ export function summarisePartialFailure(args: {
   mapWriteFailed?: boolean;
   /** R5-A8/W56: the alarm channel could not be set up. */
   channelFailed?: boolean;
+  /** R6-W5: the stored id-map was unreadable, so the single-event
+   * path failed without cancelling any OS alarm. */
+  idMapUnreadable?: boolean;
 }): ScheduleOutcome {
   const outcome: ScheduleOutcome = {
     status: 'failed',
@@ -487,7 +480,20 @@ export function summarisePartialFailure(args: {
   };
   if (args.mapWriteFailed) outcome.mapWriteFailed = true;
   if (args.channelFailed) outcome.channelFailed = true;
+  if (args.idMapUnreadable) outcome.idMapUnreadable = true;
   return outcome;
+}
+
+/**
+ * Pure heal-scope policy (R6-W5): on an unreadable id-map, a
+ * single-event path must NOT cancel all OS alarms — it owns one event
+ * and cannot rebuild the others, so it fails truthfully instead. Only
+ * a reconcile, which owns all events and rebuilds all of them, heals
+ * by cancelling all OS alarms. Both single-event call sites consult
+ * this helper; the reconcile heal is unchanged.
+ */
+export function shouldCancelAllOnUnreadableMap(scope: 'single-event' | 'reconcile'): boolean {
+  return scope === 'reconcile';
 }
 
 /** Pure reconcile plan: how many alarms the forward window wants, how
@@ -499,9 +505,9 @@ export interface ReconcilePlan {
   scheduled: number;
   /** Wanted alarms whose ring time already passed. */
   skippedPast: number;
-  /** Events with at least one enabled alarm, zero future alarm times,
-   * and zero alarm times in the forward window from today — wholly past,
-   * outside the window. */
+  /** Events with at least one enabled alarm and zero future alarm
+   * times — wholly past (R6-W2: a same-day event whose ring times all
+   * passed counts here, even though its times are in the window). */
   pastEvents: number;
 }
 
@@ -518,9 +524,8 @@ export interface EventPlan {
   wanted: number;
   /** Alarms still in the future, so actually schedulable. */
   scheduled: number;
-  /** True when the event has at least one enabled alarm, zero future
-   * alarm times, and zero alarm times in the forward window from
-   * today — wholly past, outside the window. */
+  /** True when the event has at least one enabled alarm and zero
+   * future alarm times — wholly past (R6-W2). */
   pastEvent: boolean;
 }
 
@@ -532,7 +537,7 @@ export function planOneEvent(event: ScheduleEvent, now: Date = new Date()): Even
   return {
     wanted: times.length,
     scheduled,
-    pastEvent: hasEnabledAlarm && scheduled === 0 && times.length === 0,
+    pastEvent: hasEnabledAlarm && scheduled === 0,
   };
 }
 
@@ -651,6 +656,13 @@ async function scheduleWithOptionalCancel(
   // ran (denied/transient return before any expansion, S4).
   let skippedPast = 0;
   const ids: string[] = [];
+  // R6-W4: hoisted so the outer catch can report them — set when the
+  // queue entry itself recorded the partial ids of a mid-loop throw.
+  // `recordedInQueue` says the record happened inside the entry;
+  // `queueRecordOk` says it actually landed (an unrecorded partial
+  // set counts as 0, like any failed map write).
+  let recordedInQueue = false;
+  let queueRecordOk = false;
   try {
     const native = await getNativeModules();
     if (native.Platform.OS === 'web') {
@@ -684,16 +696,23 @@ async function scheduleWithOptionalCancel(
     // recording it and heal it as an orphan. Never a nested
     // runExclusive: the map is read/written directly inside this entry.
     let mapOk = false;
+    // R6-W5: set when the stored id-map was unreadable — the
+    // single-event path fails truthfully below instead of healing.
+    let idMapUnreadable = false;
     await runExclusive(async () => {
       const read = await readIdMap();
       let map: EventNotificationIds;
       if (read.status === 'unreadable') {
-        // R5-A5: heal via the OS read-back before acting on the
-        // unreadable map — the stored record is gone, so every OS id
-        // is unattributable: cancel them all, then the fresh schedule
-        // below rebuilds this event (other events are rebuilt by the
-        // next reconcile). Permission was already checked above, so
-        // healing never runs while denied.
+        // R6-W5: fail truthfully, heal only in reconcile — a
+        // single-event path must NOT cancel all OS alarms on an
+        // unreadable map (see shouldCancelAllOnUnreadableMap): the
+        // stored record is gone, so every OS id is unattributable,
+        // and cancelling them all would silence other events the
+        // next reconcile has to rebuild. No OS call is made here.
+        if (!shouldCancelAllOnUnreadableMap('single-event')) {
+          idMapUnreadable = true;
+          return;
+        }
         await cancelNotificationIds(native, await getOsScheduledNotificationIds());
         map = {};
       } else {
@@ -702,8 +721,39 @@ async function scheduleWithOptionalCancel(
           await cancelRecordedIdsLocked(native, map, event.id);
         }
       }
-      mapOk = await scheduleFreshLocked(native, event, map, ids);
+      try {
+        mapOk = await scheduleFreshLocked(native, event, map, ids);
+      } catch (error) {
+        // R6-W4: a mid-loop throw leaves OS ids with no record unless
+        // they are written back HERE, inside this same queue entry —
+        // the old outer-catch record raced a reconcile heal that
+        // could cancel them as orphans first. Write into the
+        // already-loaded map with the raw writeIdMap (verified
+        // queue-free); never the queueing record helper here — it
+        // queues, and a nested runExclusive deadlocks. Rethrow so
+        // the outer catch reports the failure; it records nothing.
+        if (ids.length > 0) {
+          map[event.id] = ids;
+          queueRecordOk = await writeIdMap(map);
+        }
+        recordedInQueue = true;
+        mapOk = false;
+        throw error;
+      }
     });
+    if (idMapUnreadable) {
+      // R6-W5: the schedule never ran and no OS alarm was cancelled
+      // — the outcome says the map was unreadable, so the caller
+      // reports failure instead of silent success. The next
+      // reconcile heals (cancels all OS alarms and rebuilds).
+      return summarisePartialFailure({
+        granted,
+        scheduled: 0,
+        skippedPast: plan.skippedPast,
+        idMapUnreadable: true,
+        channelFailed: channelFailed ? true : undefined,
+      });
+    }
     if (!mapOk) {
       // R5-A3: the ids were scheduled but never recorded — report 0,
       // not `ids.length`, with the distinct reason. The next save
@@ -724,20 +774,21 @@ async function scheduleWithOptionalCancel(
       pastEvents: plan.pastEvents,
       channelFailed: channelFailed ? true : undefined,
     });
-  } catch (error) {
-    // Best-effort: record any ids scheduled before the failure, so a
-    // later cancel or reconcile can remove them instead of leaving
-    // orphaned alarms ringing with no record. `recordEventIds` never
-    // rejects — it returns a boolean — so there is no dead `.catch`
-    // here (R5-A3). When the record fails (R5-A3/W3), the ids are
-    // unrecorded and the reported count is 0, not `ids.length`.
-    if (ids.length > 0) {
-      const recorded = await recordEventIds(event.id, ids);
+  } catch {
+    // R6-W4: ids scheduled before a mid-loop throw were already
+    // recorded inside the same queue entry (recordedInQueue) — this
+    // catch records nothing: the old record call here raced a
+    // reconcile heal. Failures from outside the queue entry
+    // (permission/plan/channel) reach here with no ids scheduled, so
+    // the reported count is 0. When the in-queue record failed, the
+    // ids are unrecorded and the reported count is 0, not
+    // `ids.length` (R5-A3).
+    if (ids.length > 0 && recordedInQueue) {
       return summarisePartialFailure({
         granted,
-        scheduled: reportedPartialCount(ids.length, recorded),
+        scheduled: reportedPartialCount(ids.length, queueRecordOk),
         skippedPast,
-        mapWriteFailed: recorded ? undefined : true,
+        mapWriteFailed: queueRecordOk ? undefined : true,
         channelFailed: channelFailed ? true : undefined,
       });
     }
@@ -780,6 +831,11 @@ export async function cancelEventAlarms(event: ScheduleEvent): Promise<void> {
     await runExclusive(async () => {
       const read = await readIdMap();
       if (read.status === 'unreadable') {
+        // R6-W5: leave the OS untouched — a single-event cancel must
+        // NOT cancel all OS alarms on an unreadable map (see
+        // shouldCancelAllOnUnreadableMap): cancelling them all would
+        // silence other events. The next granted reconcile heals it.
+        if (!shouldCancelAllOnUnreadableMap('single-event')) return;
         // R5-A5: heal via the OS read-back before acting on the
         // unreadable map — but never while permission is denied: the
         // read-back cannot be trusted then, so leave the OS alone and
@@ -812,7 +868,7 @@ export async function cancelEventAlarms(event: ScheduleEvent): Promise<void> {
  */
 export async function reconcileAlarmsInner(events: ScheduleEvent[]): Promise<ScheduleOutcome> {
   let granted = false;
-  let channelFailed = false;
+  let channelFailed: boolean;
   // R5-A9: the plan's counts, hoisted so the outer catch can report
   // them when the plan was computed — 0 when the plan never ran or
   // threw (S28: a throwing plan is a failed outcome, never a stale one).

@@ -111,6 +111,17 @@ export function shouldRollbackToggle(outcome: ScheduleOutcome, next: boolean): b
 }
 
 /**
+ * Partial-id cancel rule (R6 W6): a failed toggle-ON that scheduled
+ * some ids before failing leaves those ids ringing — cancel them after
+ * the rollback persist, so storage OFF and the OS agree. Nothing
+ * scheduled means nothing to cancel; a toggle-OFF never rolls back,
+ * so it never cancels here.
+ */
+export function shouldCancelPartialIds(outcome: ScheduleOutcome, next: boolean): boolean {
+  return next === true && outcome.status === 'failed' && outcome.scheduled > 0;
+}
+
+/**
  * Alert rule (R5-C5/S65): turning an alarm OFF while denied raises no
  * "Alarm not set" alert — nothing was being set. Turning one ON
  * alerts exactly when the outcome has something to tell the user.

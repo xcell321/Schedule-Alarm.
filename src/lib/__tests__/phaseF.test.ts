@@ -4,6 +4,7 @@
 // Device check in T1 covers the runtime half.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { execSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
@@ -86,12 +87,21 @@ test('F2: package.json wires typecheck and lint scripts and a recursive test glo
   assert.equal(pkg.dependencies['expo-notifications'], '58.1.11');
   assert.equal(pkg.devDependencies.eslint, '10.16.0');
   assert.equal(pkg.devDependencies['@eslint/js'], '10.0.1');
+  assert.equal(pkg.devDependencies['typescript-eslint'], '8.75.0');
+  assert.equal(pkg.devDependencies['eslint-plugin-react-hooks'], '7.1.1');
 });
 
-test('F2: a minimal flat ESLint config wires the recommended set (W51)', () => {
+test('F2: a minimal flat ESLint config wires the recommended set (W51) and lints TypeScript (R6 W10)', () => {
   const config = read('eslint.config.mjs');
   assert.match(config, /@eslint\/js/);
   assert.match(config, /configs\.recommended/);
+  assert.match(config, /typescript-eslint/, 'the config wires typescript-eslint for .ts/.tsx');
+  assert.match(config, /eslint-plugin-react-hooks/, 'the config wires react-hooks so exhaustive-deps is enforced');
+  const out = execSync('npx eslint src/lib/constants.ts', { cwd: root, encoding: 'utf8' });
+  assert.ok(
+    !out.includes('File ignored because no matching configuration was supplied'),
+    'constants.ts is linted, not ignored',
+  );
 });
 
 test('F2: plain .env is gitignored (W53)', () => {

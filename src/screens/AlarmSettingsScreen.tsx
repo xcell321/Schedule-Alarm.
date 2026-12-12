@@ -37,6 +37,21 @@ export default function AlarmSettingsScreen({ event, onBack, onSave, scheduleOut
 
   const selected = alarms.find((a) => a.id === selectedId) ?? alarms[0];
 
+  /** R6 W11: Back prompts only when the alarms differ from the saved
+   * event — a clean Back goes straight back, like Detail's discard
+   * prompt (EventDetailScreen) but for alarm edits. */
+  const isDirty = JSON.stringify(alarms) !== JSON.stringify(event.alarms);
+  const handleBack = () => {
+    if (!isDirty) {
+      onBack();
+      return;
+    }
+    Alert.alert('Discard changes?', 'Your unsaved alarm changes will be lost.', [
+      { text: 'Cancel', style: 'cancel' },
+      { text: 'Discard', style: 'destructive', onPress: onBack },
+    ]);
+  };
+
   const updateAlarm = (id: string, patch: Partial<AlarmSetting>) =>
     setAlarms((prev) =>
       prev.map((a) =>
@@ -92,7 +107,7 @@ export default function AlarmSettingsScreen({ event, onBack, onSave, scheduleOut
       >
       <ScrollView contentContainerStyle={{ padding: spacing.lg, paddingBottom: 32 }} keyboardShouldPersistTaps="handled">
         <View style={{ flexDirection: 'row', alignItems: 'center' }}>
-          <Pressable onPress={onBack} hitSlop={12} style={{ paddingRight: 12 }} accessibilityLabel="Back" accessibilityRole="button">
+          <Pressable onPress={handleBack} hitSlop={12} style={{ paddingRight: 12 }} accessibilityLabel="Back" accessibilityRole="button">
             <Text style={{ fontSize: 20, fontWeight: '700', color: colors.ink }}>{'< '}</Text>
           </Pressable>
           <Text style={{ fontSize: 20, fontWeight: '700', color: colors.ink }}>Alarm settings</Text>
