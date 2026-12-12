@@ -1,6 +1,7 @@
 import { useEffect, useRef } from 'react';
 import { Animated, Pressable } from 'react-native';
 import { colors } from '../theme';
+import { useReduceMotion } from '../lib/reducedMotion';
 
 type Props = {
   value: boolean;
@@ -15,14 +16,20 @@ type Props = {
  * (S18), never an instant alignSelf jump. */
 export default function Toggle({ value, onChange, label, disabled = false }: Props) {
   const translateX = useRef(new Animated.Value(value ? 20 : 0)).current;
+  const reduceMotion = useReduceMotion();
 
   useEffect(() => {
+    if (reduceMotion) {
+      // R8 W8: instant — the knob sits at its end position, no slide.
+      translateX.setValue(value ? 20 : 0);
+      return;
+    }
     Animated.timing(translateX, {
       toValue: value ? 20 : 0,
       duration: 150,
       useNativeDriver: true,
     }).start();
-  }, [value, translateX]);
+  }, [value, reduceMotion, translateX]);
 
   return (
     <Pressable

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { computeAlarmTimes, isAlarmTimePast, isPastEvent, occursOn } from '../alarmTimes';
+import { computeAlarmTimes, eventAlarmChip, firstFutureAlarmTime, isAlarmTimePast, isPastEvent, occursOn } from '../alarmTimes';
 import { addDaysIso, toLocalIsoDate } from '../dates';
 import { alarmLabel, newAlarm } from '../types';
 import type { ScheduleEvent } from '../types';
@@ -182,4 +182,48 @@ test('alarm-level gate blocks a past ring-time alarm but allows a future one', (
   });
   assert.equal(isAlarmTimePast(event, pastAlarm, today), true);
   assert.equal(isAlarmTimePast(event, futureAlarm, today), false);
+});
+
+// --- R8 W6: far-future recurring is not past ---
+
+// Coordinator repro base: Fri Dec 11 2026 09:30. The far-future start
+// date is computed 40 days out from that `now`, never a fixed date.
+const w6Now = new Date(2026, 11, 11, 9, 30);
+const w6TodayIso = toLocalIsoDate(w6Now);
+const w6FarFutureIso = addDaysIso(w6TodayIso, 40);
+
+/** MWF event starting 40+ days out — the coordinator's live repro. */
+function makeFarFutureMwfEvent(): ScheduleEvent {
+  return makeEvent({ date: w6FarFutureIso, repeatWeekdays: [1, 3, 5] });
+}
+
+test('far-future recurring is not past (R8 W6)', () => {
+  const event = makeFarFutureMwfEvent();
+  assert.equal(isPastEvent(event, w6Now), false);
+  assert.equal(isAlarmTimePast(event, event.alarms[0], w6Now), false);
+  const first = firstFutureAlarmTime(event, w6Now);
+  assert.notEqual(first, null);
+  assert.equal(first!.at.getFullYear(), 2027);
+  assert.equal(first!.at.getMonth(), 0); // January 2027
+  assert.ok(first!.at.getTime() > w6Now.getTime());
+  assert.equal(eventAlarmChip(event, w6Now).kind, 'future');
+});
+
+test('genuinely past one-off is still past (R8 W6)', () => {
+  const event = makeEvent({ date: addDaysIso(w6TodayIso, -1) });
+  assert.equal(isPastEvent(event, w6Now), true);
+  assert.equal(eventAlarmChip(event, w6Now).kind, 'passed');
+});
+
+test('one-off far-future is not past', () => {
+  const event = makeEvent({ date: w6FarFutureIso });
+  assert.equal(isPastEvent(event, w6Now), false);
+});
+
+test('all alarms disabled is not past', () => {
+  const disabled = newAlarm(120);
+  disabled.enabled = false;
+  const event = makeFarFutureMwfEvent();
+  event.alarms = [disabled];
+  assert.equal(isPastEvent(event, w6Now), false);
 });

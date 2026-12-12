@@ -6,27 +6,21 @@ import type { AlarmSetting, ScheduleEvent } from '../lib/types';
 import type { ScheduleOutcome } from '../lib/notifications';
 import { formatDateLong, formatTime12h } from '../lib/parseSchedule';
 import { loadLastOutcome, loadPersistedFailureLog, type FailureRecord, type PersistedOutcome } from '../lib/outcomeLog';
-import { MS_PER_MINUTE } from '../lib/constants';
+import { isHorizonExpiring } from '../lib/horizon';
+import { useReduceMotion } from '../lib/reducedMotion';
 import { computeUpcoming, occursOn, ringTimeDisplay } from '../lib/alarmTimes';
 import { addDaysIso, monthGridFor, toLocalIsoDate, weekDates } from '../lib/dates';
 import BottomNav, { type NavTab } from '../components/BottomNav';
 import EventCard from '../components/EventCard';
 import Logo from '../components/Logo';
 import SchedulingStatusBanner from '../components/SchedulingStatusBanner';
+import ScreenTransition from '../components/ScreenTransition';
 import Toggle from '../components/Toggle';
 import { colors, radius, shadow, spacing } from '../theme';
 import { greetingForNow } from '../lib/greeting';
 
 // Monday-first weekday labels for the week strip (weekDates is Monday-first).
 const WEEKDAY_LABELS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
-
-/** Milliseconds in one day, from the shared minute constant (S30). */
-const MS_PER_DAY = 24 * 60 * MS_PER_MINUTE;
-/** Alarm horizon in days — matches `DEFAULT_HORIZON_DAYS` in
- * `alarmTimes.ts`: alarms are scheduled at most this far out. */
-const ALARM_HORIZON_DAYS = 28;
-/** Warn this many days before the scheduled horizon runs out (R7 W19). */
-const HORIZON_WARNING_DAYS = 3;
 
 /**
  * R7-W18 (D8): one list item's entrance — fade + small slide, 250 ms,
@@ -37,13 +31,21 @@ const HORIZON_WARNING_DAYS = 3;
 function StaggeredItem({ index, children }: { index: number; children: ReactNode }) {
   const opacity = useRef(new Animated.Value(0)).current;
   const translateY = useRef(new Animated.Value(8)).current;
+  const reduceMotion = useReduceMotion();
   useEffect(() => {
+    if (reduceMotion) {
+      // R8 W8: no animation — final values, children render directly.
+      opacity.setValue(1);
+      translateY.setValue(0);
+      return;
+    }
     const delay = Math.min(index * 40, 300);
     Animated.parallel([
       Animated.timing(opacity, { toValue: 1, duration: 250, delay, useNativeDriver: true }),
       Animated.timing(translateY, { toValue: 0, duration: 250, delay, useNativeDriver: true }),
     ]).start();
-  }, [index, opacity, translateY]);
+  }, [index, reduceMotion, opacity, translateY]);
+  if (reduceMotion) return <>{children}</>;
   return <Animated.View style={{ opacity, transform: [{ translateY }] }}>{children}</Animated.View>;
 }
 
@@ -57,9 +59,16 @@ type Props = {
   scheduleOutcome?: ScheduleOutcome | null;
   /** Corrupt stored rows dropped by the last load; Task 13 renders the notice from it. */
   droppedCount?: number;
+  /** R8 W2 (D2): true when a storage save failed or the write queue
+   * stalled — the banner below tells the user to restart and retry. */
+  writeStalled?: boolean;
+  /** R8 W5: timestamp of the last successful re-plan, fresh from App
+   * state — the horizon warning reads this first; the persisted
+   * outcome below is only the fallback. */
+  lastReconciledAt?: string | null;
 };
 
-export default function HomeScreen({ events, onOpenEvent, onAdd, onToggleAlarm, onRequestPermissions, scheduleOutcome, droppedCount }: Props) {
+export default function HomeScreen({ events, onOpenEvent, onAdd, onToggleAlarm, onRequestPermissions, scheduleOutcome, droppedCount, writeStalled, lastReconciledAt }: Props) {
   const [tab, setTab] = useState<NavTab>('home');
   const [selectedDate, setSelectedDate] = useState(() => toLocalIsoDate(new Date()));
   const [weekAnchor, setWeekAnchor] = useState(() => weekDates(toLocalIsoDate(new Date()))[0]);
@@ -168,17 +177,14 @@ export default function HomeScreen({ events, onOpenEvent, onAdd, onToggleAlarm, 
 
   /** R7-W19 code-only half: true when the last successful re-plan is
    * within 3 days of its 28-day horizon running out (or already past
-   * it) — computed from the persisted outcome's timestamp + today,
-   * never hardcoded. Only when alarms were actually scheduled; a
-   * failed/denied outcome already has its own banner. A fresh
-   * reconcile on open moves the horizon out and clears this. */
-  const horizonExpiring = useMemo(() => {
-    if (lastOutcome === null || lastOutcome.status !== 'ok' || lastOutcome.scheduled <= 0) return false;
-    const reconciledAt = new Date(lastOutcome.at).getTime();
-    if (Number.isNaN(reconciledAt)) return false;
-    const expiry = reconciledAt + ALARM_HORIZON_DAYS * MS_PER_DAY;
-    return expiry - now.getTime() <= HORIZON_WARNING_DAYS * MS_PER_DAY;
-  }, [lastOutcome, now]);
+   * it) — computed from the fresh re-plan time App passes down,
+   * falling back to the persisted outcome's timestamp when App has
+   * not yet reported a re-plan this session. A fresh reconcile on
+   * open moves the horizon out and clears this. */
+  const horizonExpiring = useMemo(
+    () => isHorizonExpiring(lastReconciledAt ?? lastOutcome?.at ?? null, now),
+    [lastReconciledAt, lastOutcome, now],
+  );
 
   return (
     <SafeAreaView style={{ flex: 1, backgroundColor: colors.bg }}>
@@ -209,6 +215,30 @@ export default function HomeScreen({ events, onOpenEvent, onAdd, onToggleAlarm, 
         failures, not only when the alarm is not set. */}
         <SchedulingStatusBanner outcome={scheduleOutcome ?? null} />
 
+        {/* R8 W2 (D2): write-queue stall banner — above the tabs so every
+        Home tab sees it, same placement as the scheduling banner. Exact
+        copy is locked by the round-8 fix plan. */}
+        {writeStalled === true && (
+          <View
+            accessibilityRole="alert"
+            style={{
+              backgroundColor: colors.amberSoft,
+              borderRadius: 18,
+              paddingVertical: 10,
+              paddingHorizontal: 16,
+              alignItems: 'center',
+              marginBottom: 12,
+            }}
+          >
+            <Text style={{ fontSize: 13, fontWeight: '700', color: colors.navy, textAlign: 'center' }}>
+              Couldn't save your schedules
+            </Text>
+            <Text style={{ fontSize: 13, color: colors.navy, textAlign: 'center' }}>
+              The save queue stalled. Restart the app and try saving again.
+            </Text>
+          </View>
+        )}
+
         {/* dropped-corrupt-row notice (B4): one line, once per launch —
         above the day list so it cannot fall below the fold (S17). */}
         {droppedCount !== undefined && droppedCount > 0 && (
@@ -231,7 +261,13 @@ export default function HomeScreen({ events, onOpenEvent, onAdd, onToggleAlarm, 
           </View>
         )}
 
-        {tab === 'home' && (
+        {/* R8 W7 (D7): the tab branches run the shared screen transition,
+        keyed by tab — every Home → Calendar → More switch replays the
+        fade + small slide; reduced motion is handled inside
+        ScreenTransition (R8 W8). The header and banners above stay
+        outside so they do not re-animate on a tab switch. */}
+        <ScreenTransition screenKey={tab}>
+          {tab === 'home' && (
           <>
             {/* R7-W19 code-only half: non-blocking horizon warning — the
             scheduled alarms only reach 28 days past the last re-plan. */}
@@ -658,6 +694,7 @@ export default function HomeScreen({ events, onOpenEvent, onAdd, onToggleAlarm, 
             )}
           </>
         )}
+        </ScreenTransition>
       </ScrollView>
       <BottomNav active={tab} onNavigate={setTab} onAdd={onAdd} />
     </SafeAreaView>

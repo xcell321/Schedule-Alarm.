@@ -4,7 +4,7 @@ import { StatusBar } from 'expo-status-bar';
 import * as Notifications from 'expo-notifications';
 import type { AlarmSetting, ScheduleEvent } from './src/lib/types';
 import { withAllAlarmsDisabled } from './src/lib/types';
-import { addEvent, deleteEvent, loadEvents, loadErrorCopy, saveEvents, updateEvent } from './src/lib/storage';
+import { addEvent, deleteEvent, isWriteQueueStalled, loadEvents, loadErrorCopy, saveEvents, updateEvent } from './src/lib/storage';
 import { createToggleGuard, nextRepeatState, nextToggleState, rollbackToggle, shouldCancelPartialIds, shouldRollbackToggle, toggleOutcomeNeedsAlert } from './src/lib/toggleChain';
 import {
   cancelEventAlarms,
@@ -61,6 +61,14 @@ export default function App() {
   const [saveNotice, setSaveNotice] = useState<string | null>(null);
   /** Rows dropped as corrupt by the last load (Task 13); 0 means none. */
   const [droppedCount, setDroppedCount] = useState(0);
+  /** R8 W2 (D2): true when a storage save failed or the write queue
+   * stalled — Home shows the stall banner until a fresh save succeeds. */
+  const [writeStalled, setWriteStalled] = useState(false);
+  /** R8 W5: timestamp of the last successful re-plan, fresh from this
+   * session — Home reads the horizon warning from this, not from the
+   * persisted outcome. A failed/denied outcome is not a re-plan and
+   * never moves it. */
+  const [lastReconciledAt, setLastReconciledAt] = useState<string | null>(null);
   /** S40: permission is asked once, lazily, at the first alarm creation. */
   const permissionRequestedRef = useRef(false);
   const saveNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -232,6 +240,9 @@ export default function App() {
       // from, not wiped by, the reconcile.
       const outcome = await reconcileAlarmsFresh(() => eventsRef.current);
       setLastOutcome(outcome);
+      // R8 W5: a successful re-plan moves the horizon — a failed or
+      // empty one is not a re-plan and leaves it where it was.
+      if (outcome.status === 'ok' && outcome.scheduled > 0) setLastReconciledAt(new Date().toISOString());
     } catch {
       // reconcileAlarmsFresh reports failures as an outcome, never throws;
       // this only guards the spinner against an unexpected throw.
@@ -261,12 +272,18 @@ export default function App() {
       // during loadEvents `eventsRef.current` is still `[]`, and a
       // reconcile from that empty snapshot would wipe the OS schedule.
       if (nextState === 'active' && bootstrapDoneRef.current && !loadErrorRef.current) {
+        // R8 W2 (D2): a stall that fired while the app was backgrounded
+        // surfaces as the banner on return, even with no new save.
+        if (isWriteQueueStalled()) setWriteStalled(true);
         void (async () => {
           try {
             // R7-W2: the fresh entry reads the list inside the queue
             // entry from this thunk, never a snapshot at call time.
             const outcome = await reconcileAlarmsFresh(() => eventsRef.current);
             setLastOutcome(outcome);
+            // R8 W5: a successful re-plan moves the horizon — a failed
+            // or empty one is not a re-plan and leaves it where it was.
+            if (outcome.status === 'ok' && outcome.scheduled > 0) setLastReconciledAt(new Date().toISOString());
           } catch {
             // reconcileAlarmsFresh reports failures as an outcome, never throws;
             // this only guards against an unexpected throw.
@@ -287,6 +304,9 @@ export default function App() {
    * alerts, S65); the banner still updates. */
   const reportSchedulingOutcome = (outcome: ScheduleOutcome, opts?: { silent?: boolean }) => {
     setLastOutcome(outcome);
+    // R8 W5: only a successful re-plan moves the horizon — a failed
+    // or denied outcome is not a re-plan.
+    if (outcome.status === 'ok' && outcome.scheduled > 0) setLastReconciledAt(new Date().toISOString());
     if (opts?.silent) return;
     const copy = schedulingOutcomeCopy(outcome);
     if (copy) Alert.alert(copy.title, copy.message);
@@ -331,9 +351,13 @@ export default function App() {
       const toSave = recordOnly ? withAllAlarmsDisabled(event) : event;
       const saved = await addEvent(toSave);
       if (!saved) {
+        // R8 W2 (D2): a failed save raises the stall banner.
+        setWriteStalled(true);
         Alert.alert("Couldn't save", "Couldn't save — try again.");
         return;
       }
+      // R8 W2 (D2, Review Focus 2): a fresh success clears the banner.
+      setWriteStalled(false);
       setEventsLatest((prev) => [...prev, toSave]);
       if (!recordOnly) {
         // S40: the first alarm creation is when permission is asked —
@@ -417,9 +441,13 @@ export default function App() {
       }
       const saved = await updateEvent(toSave.id, toSave);
       if (!saved) {
+        // R8 W2 (D2): a failed save raises the stall banner.
+        setWriteStalled(true);
         Alert.alert("Couldn't save", "Couldn't save — try again.");
         return;
       }
+      // R8 W2 (D2, Review Focus 2): a fresh success clears the banner.
+      setWriteStalled(false);
       setEventsLatest((prev) => prev.map((e) => (e.id === toSave.id ? toSave : e)));
       if (!skipReschedule) {
         const outcome = await reschedule(toSave);
@@ -525,12 +553,16 @@ export default function App() {
         const target = nextToggleState(latest, alarm.id, next).event;
         const saved = await updateEvent(target.id, target);
         if (!saved) {
+          // R8 W2 (D2): a failed save raises the stall banner.
+          setWriteStalled(true);
           setEventsLatest((prev) =>
             prev.map((e) => (e.id === event.id ? rollbackToggle(e, alarm.id, alarm.enabled) : e)),
           );
           Alert.alert("Couldn't save", "Couldn't save — try again.");
           return;
         }
+        // R8 W2 (D2, Review Focus 2): a fresh success clears the banner.
+        setWriteStalled(false);
         const outcome = await reschedule(target);
         // W33: a denied or failed schedule rolls the toggle back too —
         // not only a persist failure — and the rollback is persisted,
@@ -592,6 +624,8 @@ export default function App() {
         const target = nextRepeatState(latest, next, preserved).event;
         const saved = await updateEvent(target.id, target);
         if (!saved) {
+          // R8 W2 (D2): a failed save raises the stall banner.
+          setWriteStalled(true);
           setEventsLatest((prev) =>
             prev.map((e) =>
               e.id === event.id ? { ...e, repeatWeekdays: event.repeatWeekdays } : e,
@@ -600,6 +634,8 @@ export default function App() {
           Alert.alert("Couldn't save", "Couldn't save — try again.");
           return;
         }
+        // R8 W2 (D2, Review Focus 2): a fresh success clears the banner.
+        setWriteStalled(false);
         const outcome = await reschedule(target);
         // W33: a denied or failed schedule rolls the repeat toggle
         // back too — turning Repeats ON must not claim success the OS
@@ -724,6 +760,8 @@ export default function App() {
           events={events}
           scheduleOutcome={lastOutcome}
           droppedCount={droppedCount}
+          writeStalled={writeStalled}
+          lastReconciledAt={lastReconciledAt}
           onOpenEvent={(event) => setScreen({ name: 'detail', eventId: event.id })}
           onAdd={() => setScreen({ name: 'upload' })}
           onToggleAlarm={handleToggleAlarm}
@@ -762,6 +800,8 @@ export default function App() {
           events={events}
           scheduleOutcome={lastOutcome}
           droppedCount={droppedCount}
+          writeStalled={writeStalled}
+          lastReconciledAt={lastReconciledAt}
           onOpenEvent={(event) => setScreen({ name: 'detail', eventId: event.id })}
           onAdd={() => setScreen({ name: 'upload' })}
           onToggleAlarm={handleToggleAlarm}

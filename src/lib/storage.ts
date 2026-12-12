@@ -5,7 +5,7 @@
 
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import type { ScheduleEvent } from './types';
-import { logSchedulingFailure } from './outcomeLog';
+import { logSchedulingFailure, persistFailureLog } from './outcomeLog';
 import { validateStoredEvent } from './validateEvent';
 
 export const EVENTS_KEY = '@schedule-alarm/events/v1';
@@ -186,10 +186,35 @@ export function loadErrorCopy(status: 'corrupt' | 'error'): { title: string; mes
  * (S46) and marks the queue stalled (R7 W3, D3): the NEXT write
  * resets to a fresh chain instead of waiting forever. This explicitly
  * reverses the R6 W3 order-over-liveness trade-off for a step that
- * never settles — it has no order left to protect — so a late
- * landing of the dropped step is ignored, never applied.
+ * never settles — it has no order left to protect. Honest guarantee
+ * (R8 W1, D1): a physical `setItem` already in flight when the
+ * watchdog fires CANNOT be recalled, so a late landing can still
+ * transiently overwrite disk with an older list; the stale step is
+ * detected the moment it settles (generation stamp) and the newest
+ * intended state is re-written immediately, bounding the wrong-disk
+ * window to the repair write.
  */
 let writeQueue: Promise<unknown> = Promise.resolve();
+
+/** Generation counter for queued writes (R8 W1, D1): incremented on
+ * every `runExclusive` entry. Each step captures the generation at
+ * issue; a step that settles after a newer write was issued is stale
+ * — its payload is older than the newest intended state. */
+let writeGeneration = 0;
+
+/** The newest intended event list (R8 W1, D1): updated to the payload
+ * on every `writeEvents` call — i.e. by `saveEvents`, `addEvent`,
+ * `updateEvent`, and `deleteEvent`. A stale step's repair re-writes
+ * this, never an older payload. */
+let latestEvents: ScheduleEvent[] | null = null;
+
+/** The payload of the last `writeEvents` whose `setItem` actually
+ * landed on disk (R8 W1, D1). A step is only stale when the last
+ * landing is NOT the newest intended state — healthy FIFO order also
+ * leaves an earlier step's generation behind the newest issued one,
+ * but its payload lands before the newer write, so it never clobbers
+ * and must not trigger a repair. */
+let lastLandedEvents: ScheduleEvent[] | null = null;
 
 /** Set by the watchdog when a queued step never settles (R7 W3, D3).
  * While set, the next `runExclusive` call resets the chain first. */
@@ -212,11 +237,15 @@ export function isWriteQueueStalled(): boolean {
 }
 
 /**
- * Drops the hung chain and starts a fresh one (R7 W3, D3). A
- * late-settling hung step is ignored, never applied. Logs the stall
- * via `logSchedulingFailure` unless the watchdog already recorded
- * this stall episode. A no-op when the queue is not stalled, so a
- * stray call can never break the serialization of a healthy queue.
+ * Drops the hung chain and starts a fresh one (R7 W3, D3). Honest
+ * guarantee (R8 W1, D1): a late-settling hung step can still
+ * transiently overwrite disk — its physical `setItem` was already in
+ * flight and cannot be recalled. The stale step is detected the moment
+ * it settles (generation stamp) and the newest intended state is
+ * re-written immediately. Logs the stall via `logSchedulingFailure`
+ * unless the watchdog already recorded this stall episode. A no-op
+ * when the queue is not stalled, so a stray call can never break the
+ * serialization of a healthy queue.
  */
 export function resetStalledWriteQueue(reason: string): void {
   if (!writeQueueStalled) return;
@@ -224,14 +253,31 @@ export function resetStalledWriteQueue(reason: string): void {
   writeQueueStalled = false;
   if (!stallRecorded) {
     logSchedulingFailure(reason);
+    // R8 W2 (D2): persist the stall in the failure ring — the
+    // in-memory log alone dies with the process, so the stall would
+    // never reach Home "Alarm history" after a restart. Best-effort:
+    // `persistFailureLog` writes AsyncStorage directly, never through
+    // `runExclusive`, so it cannot nest or break the queue.
+    void persistFailureLog();
   }
   stallRecorded = false;
 }
 
 export function runExclusive<T>(fn: () => Promise<T>, timeoutMs: number = WRITE_QUEUE_TIMEOUT_MS): Promise<T> {
+  // R8 W1 (D1): stamp the generation at issue — a step that settles
+  // after a newer write was issued is stale and gets repaired on
+  // settle (see the step-settled handler below).
+  writeGeneration += 1;
+  const generationAtIssue = writeGeneration;
+  // One stale landing issues at most one repair (R8 W1): the handler
+  // below runs once per step, and this flag is its guard.
+  let repairIssued = false;
   // R7 W3 (D3): a stalled queue recovers on the next write — reset
   // to a fresh chain first, then run. The hung step is dropped; its
-  // late landing can no longer clobber a newer write.
+  // late landing can still transiently overwrite disk with an older
+  // list (its physical `setItem` cannot be recalled) — the stale step
+  // is detected on settle and the newest state is re-written
+  // immediately (R8 W1, D1).
   if (writeQueueStalled) {
     resetStalledWriteQueue('Storage write queue stalled — starting fresh');
   }
@@ -248,12 +294,44 @@ export function runExclusive<T>(fn: () => Promise<T>, timeoutMs: number = WRITE_
           `Storage write queue stalled after ${timeoutMs}ms`,
         );
         stallRecorded = true;
+        // R8 W2 (D2): persist the stall in the failure ring, so it
+        // survives a restart and appears in Home "Alarm history".
+        // Best-effort — a failed ring write never breaks the queue.
+        void persistFailureLog();
       }
       reject(new Error(`Storage write timed out after ${timeoutMs}ms`));
     }, timeoutMs);
     step.then(
       (value) => {
         clearTimeout(timer);
+        // R8 W1 (D1): the step settled — but if a newer write was
+        // issued since AND the last thing to land on disk is not the
+        // newest intended state, this step is stale: its older payload
+        // just overwrote the newer one. Re-write the newest intended
+        // state immediately as a fresh chain step (never nested
+        // `runExclusive` — this handler runs outside the step body,
+        // so it cannot deadlock). Both conjuncts matter: the
+        // generation check alone also fires for healthy FIFO order,
+        // where an earlier step settles before the newer write runs —
+        // and the repair itself is generation-stamped, so without the
+        // landed check each repair would spawn the next one forever.
+        // The repair write is itself generation-stamped, so a second
+        // stale landing re-triggers repair instead of silently
+        // winning.
+        const newest = latestEvents;
+        if (
+          generationAtIssue < writeGeneration &&
+          newest !== null &&
+          lastLandedEvents !== newest &&
+          !repairIssued
+        ) {
+          repairIssued = true;
+          void runExclusive(() => writeEvents(newest)).catch(() => {
+            // The repair hung; the watchdog already recorded the
+            // stall (surfaced by T2's stall path). Never let a
+            // background repair raise an unhandled rejection.
+          });
+        }
         resolve(value);
       },
       (error) => {
@@ -285,8 +363,19 @@ export async function saveEvents(events: ScheduleEvent[]): Promise<boolean> {
  * (nesting `runExclusive` would deadlock — the inner step waits on a
  * chain the outer step has not finished yet). */
 async function writeEvents(events: ScheduleEvent[]): Promise<boolean> {
+  // R8 W1 (D1): this is the newest intended state — every write path
+  // (`saveEvents`, `addEvent`, `updateEvent`, `deleteEvent`) funnels
+  // through here, so a stale step's repair re-writes this payload.
+  // Recorded before the write lands: the intent is newest from the
+  // moment the step runs, even if this `setItem` itself then hangs.
+  latestEvents = events;
   try {
     await AsyncStorage.setItem(EVENTS_KEY, JSON.stringify(events));
+    // R8 W1 (D1): this payload is now the last one on disk — the
+    // settled handler compares it against `latestEvents` to tell a
+    // stale landing (older payload on disk) from healthy FIFO order.
+    // Updated only on success: a failed write lands nothing.
+    lastLandedEvents = events;
     // The disk changed: the cache is stale, drop it (a failed write
     // leaves the cache alone — disk is unchanged then).
     clearEventsCache();

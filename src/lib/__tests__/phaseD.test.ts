@@ -560,3 +560,41 @@ test('R6 W11: Settings Back prompts only when the alarms are dirty', () => {
     'a clean Back calls onDiscard directly instead of prompting',
   );
 });
+
+// --- R8 W2: write-queue stall surfaces in a Home banner ---
+
+test('R8 W2: App tracks the stall flag and Home renders the stall banner', () => {
+  const appSrc = read('App.tsx');
+  assert.match(appSrc, /writeStalled/, 'App tracks the stall flag');
+  const homeSrc = read('src/screens/HomeScreen.tsx');
+  assert.match(homeSrc, /writeStalled/, 'Home renders the stall banner');
+});
+
+// --- R8 W5: horizon warning reads the fresh re-plan time ---
+
+test('R8 W5: App passes the fresh re-plan time to Home and Home uses it for the horizon', () => {
+  const appSrc = read('App.tsx');
+  assert.match(appSrc, /lastReconciledAt/, 'App passes the fresh re-plan time to Home');
+  const homeSrc = read('src/screens/HomeScreen.tsx');
+  assert.match(homeSrc, /isHorizonExpiring\(/, 'Home horizon uses the fresh prop');
+});
+
+// --- R8 W8: transitions, stagger, and toggle respect reduced motion ---
+
+test('R8 W8: ScreenTransition, StaggeredItem, and Toggle respect reduced motion', () => {
+  const screenTransitionSrc = read('src/components/ScreenTransition.tsx');
+  assert.match(screenTransitionSrc, /useReduceMotion/, 'ScreenTransition respects reduced motion');
+  const homeSrc = read('src/screens/HomeScreen.tsx');
+  assert.match(homeSrc, /useReduceMotion/, 'StaggeredItem respects reduced motion');
+  const toggleSrc = read('src/components/Toggle.tsx');
+  assert.match(toggleSrc, /useReduceMotion/, 'Toggle respects reduced motion');
+  const reducedMotionSrc = read('src/lib/reducedMotion.ts');
+  assert.match(reducedMotionSrc, /isReduceMotionEnabled/, 'shared hook queries the setting');
+});
+
+// --- R8 W7: bottom-nav tab switches animate ---
+
+test('R8 W7: tab switches run the screen transition', () => {
+  const homeSrc = read('src/screens/HomeScreen.tsx');
+  assert.match(homeSrc, /<ScreenTransition screenKey=\{tab\}>/, 'tab switches run the screen transition');
+});

@@ -23,7 +23,7 @@
 // so alarms also show while the app is in the foreground.
 
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { computeAlarmTimes } from './alarmTimes';
+import { computeAlarmTimes, hasFutureOccurrence } from './alarmTimes';
 import { MS_PER_MINUTE } from './constants';
 import { formatTime12h } from './parseSchedule';
 import { recordSchedulingOutcome } from './outcomeLog';
@@ -325,12 +325,21 @@ async function hasPermission(native: NativeModules): Promise<boolean> {
   return (await checkPermission(native)) === 'granted';
 }
 
-/** Asks the user for notification permission. Returns true if granted. */
-export async function requestAlarmPermissions(): Promise<boolean> {
+/** Asks the user for notification permission. Returns true if granted.
+ * Only the silent permission read is bounded (R8-W3): the system dialog
+ * may take the user longer than BRIDGE_TIMEOUT_MS to answer, so the
+ * request stays raw and is never cut off. The optional `injected`
+ * parameter is the test seam (same shape as checkPermission(native));
+ * production callers omit it and the lazy loader runs. */
+export async function requestAlarmPermissions(injected?: NativeModules): Promise<boolean> {
   try {
-    const native = await getNativeModules();
+    const native = injected ?? (await getNativeModules());
     if (native.Platform.OS === 'web') return false;
-    const current = await native.Notifications.getPermissionsAsync();
+    const current = await withTimeout(
+      native.Notifications.getPermissionsAsync(),
+      BRIDGE_TIMEOUT_MS,
+      'getPermissionsAsync',
+    );
     if (current.status === 'granted') return true;
     const requested = await native.Notifications.requestPermissionsAsync();
     return requested.status === 'granted';
@@ -544,9 +553,9 @@ export interface ReconcilePlan {
 /** Pure plan for one event (R5-A9/S2/S42): exactly ONE expansion —
  * the forward-window list from the start of today. `scheduled` is
  * filtered from that same list (ring time after `now`), never a second
- * expansion, and `pastEvent` is derived from those two counts — the
- * old code expanded 3–4× per event (`computeAlarmTimes` twice plus
- * `isPastEvent`'s own expansion, plus the past check re-expanding).
+ * expansion, and `pastEvent` is derived from those two counts plus
+ * `hasFutureOccurrence` — a far-future repeating event has zero
+ * scheduled alarms inside the window but is not past (R8 W6).
  * Alarms whose ring time fell before today started belong to
  * yesterday's plan, not this window's, so they are not counted. */
 export interface EventPlan {
@@ -554,8 +563,10 @@ export interface EventPlan {
   wanted: number;
   /** Alarms still in the future, so actually schedulable. */
   scheduled: number;
-  /** True when the event has at least one enabled alarm and zero
-   * future alarm times — wholly past (R6-W2). */
+  /** True when the event has at least one enabled alarm, zero future
+   * alarm times inside the window, AND no future ring time ever —
+   * wholly past (R6-W2). A far-future repeating event is not past
+   * (R8 W6). */
   pastEvent: boolean;
 }
 
@@ -567,7 +578,7 @@ export function planOneEvent(event: ScheduleEvent, now: Date = new Date()): Even
   return {
     wanted: times.length,
     scheduled,
-    pastEvent: hasEnabledAlarm && scheduled === 0,
+    pastEvent: hasEnabledAlarm && scheduled === 0 && !hasFutureOccurrence(event, now),
   };
 }
 
@@ -591,27 +602,52 @@ export function planReconciliation(
   return { wanted, scheduled, skippedPast: wanted - scheduled, pastEvents };
 }
 
-/** Schedules one alarm notification; returns the OS notification id. */
-async function scheduleOneAlarm(
+/** Schedules one alarm notification; returns the OS notification id.
+ * Exported for the unit test, which drives it with a fake native (the
+ * real bridge is never mocked) — the public schedule paths load the
+ * native modules themselves and cannot take a fake. */
+export async function scheduleOneAlarm(
   native: NativeModules,
   event: ScheduleEvent,
   alarm: AlarmSetting,
   at: Date,
 ): Promise<string> {
-  return withTimeout(
-    native.Notifications.scheduleNotificationAsync({
-      content: {
-        title: event.title,
-        body: `Alarm — ${formatTime12h(event.startTime)} · ${alarmLabel(alarm.offsetMinutes)}`,
-        // Ringtone choice is stored on the alarm; the channel sound is
-        // 'default' until a custom sound file is bundled (future work).
-        sound: 'default',
-      },
-      trigger: { type: native.Notifications.SchedulableTriggerInputTypes.DATE, date: at },
-    }),
-    BRIDGE_TIMEOUT_MS,
-    'scheduleNotificationAsync',
+  // R8-W4: withTimeout bounds the WAIT, not the native call — a call
+  // that lands after the timeout already won still returns an id, and
+  // that id would ring unrecorded (and a user re-toggle would then
+  // double-ring). The race below stays the timeout signal; this handler
+  // cancels a late-landed id the moment its native call resolves, so
+  // no phantom ring survives. A late rejection stays swallowed (the
+  // existing withTimeout behaviour). The timed-out caller still gets
+  // the timeout rejection and the id is still excluded from the
+  // recorded ids/map — the cancellation is the only change.
+  const nativeCall = native.Notifications.scheduleNotificationAsync({
+    content: {
+      title: event.title,
+      body: `Alarm — ${formatTime12h(event.startTime)} · ${alarmLabel(alarm.offsetMinutes)}`,
+      // Ringtone choice is stored on the alarm; the channel sound is
+      // 'default' until a custom sound file is bundled (future work).
+      sound: 'default',
+    },
+    trigger: { type: native.Notifications.SchedulableTriggerInputTypes.DATE, date: at },
+  });
+  let timedOut = false;
+  void nativeCall.then(
+    (id) => {
+      if (timedOut) {
+        // Best-effort: cancelNotificationIds never throws, and the
+        // void keeps this handler from rejecting into the caller.
+        void cancelNotificationIds(native, [id]);
+      }
+    },
+    () => undefined,
   );
+  try {
+    return await withTimeout(nativeCall, BRIDGE_TIMEOUT_MS, 'scheduleNotificationAsync');
+  } catch (error) {
+    timedOut = true;
+    throw error;
+  }
 }
 
 /**
