@@ -282,6 +282,32 @@ test('timed-out persist helpers resolve false so the App failure branches run (R
   }
 });
 
+// fix/async-storage-sdk58: a load/seed failure captures the underlying
+// error — the error screen shows it as muted detail text and the
+// catch logs it, so the next phone failure is diagnosable from the
+// screen and the Metro log instead of a bare generic message.
+test('load failure captures the underlying error detail and shows it', () => {
+  const bootstrap = extractFunctionBody(appSource, 'const bootstrap = useCallback(async () => {');
+  // The catch binds the thrown value and extracts a message from it.
+  assert.match(bootstrap, /catch \(err\)/);
+  assert.match(bootstrap, /err instanceof Error \? err\.message : String\(err\)/);
+  assert.match(bootstrap, /setLoadErrorDetail\(detail\)/);
+  // The catch logs the failure instead of only setting state.
+  assert.match(bootstrap, /console\.error/);
+  // The detail is cleared on a fresh bootstrap attempt, like the status.
+  assert.match(bootstrap, /setLoadErrorDetail\(null\)/);
+  // The error screen renders the detail under the generic message.
+  const errorBranch = appSource.slice(
+    appSource.indexOf(') : loadError ? ('),
+    appSource.indexOf('ScreenTransition screenKey'),
+  );
+  assert.ok(errorBranch.includes('loadErrorDetail'), 'error screen must render the detail');
+  assert.match(errorBranch, /\{loadErrorDetail !== null && \(/);
+  // Small (13px — the D9 minimum, smaller than the 14px generic
+  // message) and muted.
+  assert.match(errorBranch, /fontSize: 13/);
+});
+
 // R9-W9 (T9): a transient permission read must not consume the
 // one-time prompt — `ensureAlarmPermission` sets the ref only after a
 // definitive answer (granted or denied), never before the await and
