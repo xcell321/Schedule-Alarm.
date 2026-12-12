@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   deriveEndTimeNextDay,
+  durationWarning,
   fieldErrors,
   hasFutureOccurrence,
   isDateTimeUnchanged,
@@ -525,4 +526,70 @@ test('R6 W8: title-only edit of a stored late-night event still passes the exemp
     { now, original },
   );
   assert.equal(errors.date, undefined);
+});
+
+// ---------------------------------------------------------------------------
+// R7 W1: the scan covers today..today+7, so a once-a-week class whose
+// own day already passed this week is found at its next occurrence.
+// ---------------------------------------------------------------------------
+
+/** The Friday of the week `from` falls in, at 09:30 — after an 08:00
+ * class start, so today's occurrence already passed. Derived from the
+ * passed-in date, never a literal calendar date. */
+function fridayAfterClassStart(from: Date): Date {
+  const daysToFriday = (5 - from.getDay() + 7) % 7;
+  return new Date(from.getFullYear(), from.getMonth(), from.getDate() + daysToFriday, 9, 30);
+}
+
+test('hasFutureOccurrence finds the next occurrence exactly 7 days out', () => {
+  const now = fridayAfterClassStart(new Date());
+  const fridayIso = toLocalIsoDate(now);
+  const input = {
+    title: 'Friday Class',
+    date: fridayIso,
+    startTime: '08:00',
+    endTime: '09:00',
+    repeatWeekdays: [5],
+  };
+  // Today's 08:00 occurrence already passed; the next one is exactly
+  // 7 days out — inside the window, so the event is not past.
+  assert.equal(hasFutureOccurrence(input, now), true);
+  assert.equal(fieldErrors(input, { now }).date, undefined);
+});
+
+test('hasFutureOccurrence still returns false for a non-repeating event whose start passed', () => {
+  const now = fridayAfterClassStart(new Date());
+  const fridayIso = toLocalIsoDate(now);
+  const input = {
+    title: 'Friday Class',
+    date: fridayIso,
+    startTime: '08:00',
+    endTime: '09:00',
+  };
+  assert.equal(hasFutureOccurrence(input, now), false);
+  assert.equal(
+    fieldErrors(input, { now }).date,
+    'This event already passed — pick a future date or time.',
+  );
+});
+
+// ---------------------------------------------------------------------------
+// R7 W5: a duration sanity warning — an event over 12 hours long is
+// almost certainly a mistyped start or end time. Warns only, never
+// blocks a save.
+// ---------------------------------------------------------------------------
+
+test('durationWarning flags a 16.5-hour stretch', () => {
+  assert.equal(
+    durationWarning('08:00', '00:30', true),
+    'This event is over 12 hours long — check the start and end times.',
+  );
+});
+
+test('durationWarning passes a normal night class', () => {
+  assert.equal(durationWarning('23:30', '00:30', true), null);
+});
+
+test('durationWarning passes a 12-hour event exactly', () => {
+  assert.equal(durationWarning('08:00', '20:00', false), null);
 });

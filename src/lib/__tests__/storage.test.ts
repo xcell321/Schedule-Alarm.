@@ -6,12 +6,15 @@ import {
   clearEventsCache,
   deleteEvent,
   EVENTS_KEY,
+  isWriteQueueStalled,
   loadEvents,
   parseStoredEvents,
   prunePastOneOffEvents,
+  runExclusive,
   updateEvent,
   WRITE_QUEUE_TIMEOUT_MS,
 } from '../storage';
+import { clearFailureLog, getFailureLog } from '../outcomeLog';
 import { addDaysIso, toLocalIsoDate } from '../dates';
 import type { ScheduleEvent } from '../types';
 
@@ -463,13 +466,18 @@ test('updateEvent can still update a wholly-past event (title-only edit path)', 
   assert.equal(stored.events.length, 0); // still pruned from the display list
 });
 
-// R6 W3: the watchdog rejects the caller but no longer advances the
-// queue — a write whose step resolves late (~6 s, past the 5 s
-// watchdog) must land BEFORE the newer write queued behind it, never
-// after it. The first caller still rejects at ~5 s; the second write
-// resolves once the first lands; the read returns the second write's
-// value (no clobber).
-test('a late-landing write does not clobber a newer write queued behind it (R6 W3)', async (t) => {
+// R7 W3 (D3, supersedes R6 W3): the R6 order-over-liveness trade-off
+// is explicitly reversed for a step that never settles in time. The
+// watchdog rejects the first caller at ~5 s and marks the queue
+// stalled; the second write does NOT wait for the slow step — it
+// resets to a fresh chain and resolves promptly. The slow step's
+// physical write was already issued to AsyncStorage before the
+// watchdog fired, so the queue cannot recall it: this test pins the
+// liveness (second write resolves fast, stall recorded) and does NOT
+// assert the final store contents, which the late landing may still
+// overwrite. A step that never settles has no order left to protect.
+test('a slow write past the watchdog is dropped — the next write starts fresh (R7 W3)', async (t) => {
+  clearFailureLog();
   const started = Date.now();
   // Only the first setItem is slow (~6 s, past the watchdog); later
   // ones are immediate — this models a hung bridge that eventually
@@ -500,19 +508,38 @@ test('a late-landing write does not clobber a newer write queued behind it (R6 W
   const elapsed = Date.now() - started;
   assert.ok(elapsed >= WRITE_QUEUE_TIMEOUT_MS, `watchdog fired too early: ${elapsed}ms`);
   assert.ok(elapsed < WRITE_QUEUE_TIMEOUT_MS + 5000, `watchdog fired too late: ${elapsed}ms`);
-  // ...but its step is still in flight, so the second write queues
-  // behind it and only runs once the first lands (~6 s).
+  assert.equal(isWriteQueueStalled(), true);
+  // ...and the second write starts fresh instead of waiting for the
+  // slow step to land (~6 s): it resolves well before the slow step
+  // could have settled.
+  const secondStarted = Date.now();
   assert.equal(await addEvent(relativeEvent('second', 2)), true);
-  // Read only once the first step has had time to land — otherwise
-  // the read races the late write and the clobber is invisible.
-  const untilFirstLands = started + slowMs + 500 - Date.now();
-  if (untilFirstLands > 0) {
-    await new Promise((resolve) => setTimeout(resolve, untilFirstLands));
-  }
-  const loaded = await loadEvents();
-  assert.equal(loaded.status, 'ok');
-  assert.deepEqual(
-    loaded.events.map((e) => e.id).sort(),
-    ['first', 'second'],
+  const secondElapsed = Date.now() - secondStarted;
+  assert.ok(
+    secondElapsed < slowMs - WRITE_QUEUE_TIMEOUT_MS,
+    `second write waited on the hung step: ${secondElapsed}ms`,
+  );
+  assert.equal(isWriteQueueStalled(), false);
+  assert.ok(
+    getFailureLog().some((record) => /stall/i.test(record.reason)),
+    'the stall was recorded in the failure log',
+  );
+});
+
+// R7 W3 (D3): a hung step must not stall later writes forever. The
+// watchdog rejects the hung step's caller and marks the queue stalled;
+// the NEXT runExclusive call resets to a fresh chain, so the later
+// write resolves instead of waiting on a step that never settles.
+// Only the timed wrapper's rejection is awaited — never the raw hung
+// step — so the suite cannot hang on it.
+test('a hung step does not stall later writes forever (R7 W3)', async () => {
+  clearFailureLog();
+  await assert.rejects(runExclusive(() => new Promise(() => {}), 50), /timed out/i);
+  assert.equal(isWriteQueueStalled(), true);
+  assert.equal(await runExclusive(() => Promise.resolve('ok')), 'ok');
+  assert.equal(isWriteQueueStalled(), false);
+  assert.ok(
+    getFailureLog().some((record) => /stall/i.test(record.reason)),
+    'the stall was recorded in the failure log',
   );
 });

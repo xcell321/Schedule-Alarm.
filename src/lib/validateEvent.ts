@@ -61,6 +61,29 @@ export function deriveEndTimeNextDay(startTime: string, endTime: string): boolea
   return minutesOf(endTime) < minutesOf(startTime);
 }
 
+/** Longest event that needs no warning: 12 hours (R7 W5). */
+export const MAX_REASONABLE_DURATION_MINUTES = 12 * 60;
+
+/**
+ * Non-blocking duration sanity warning (R7 W5): an event whose wrapped
+ * duration exceeds 12 hours is almost certainly a mistyped start or
+ * end time — e.g. a 23:30–00:30 night class edited to start 08:00
+ * becomes a 16.5 h stretch. Returns the warning copy, or `null` when
+ * the duration is reasonable. Warns only — it never blocks a save.
+ */
+export function durationWarning(
+  startTime: string,
+  endTime: string,
+  endTimeNextDay: boolean,
+): string | null {
+  const durationMinutes =
+    minutesOf(endTime) + (endTimeNextDay ? 24 * MINUTES_PER_HOUR : 0) - minutesOf(startTime);
+  if (durationMinutes > MAX_REASONABLE_DURATION_MINUTES) {
+    return 'This event is over 12 hours long — check the start and end times.';
+  }
+  return null;
+}
+
 /** Weekday (0 = Sunday) of a `YYYY-MM-DD` date. */
 function weekdayOf(dateIso: string): number {
   const [year, month, day] = dateIso.split('-').map(Number);
@@ -78,9 +101,11 @@ function occurrenceStart(dateIso: string, startTime: string): Date {
  * True when the event has at least one occurrence whose start is still
  * in the future (R6 W1): a repeating event whose start time today
  * already passed is NOT past while a later repeat day is still ahead.
- * Scans occurrence dates from `max(event.date, today)` forward 7 days
- * — any repeat weekday recurs within 7 days. A non-repeating event
- * has only its own date as an occurrence.
+ * Scans occurrence dates from `max(event.date, today)` forward 8 days
+ * (today..today+7) — a repeat weekday recurs within 7 days, but when
+ * today's occurrence already passed it recurs at today+7, which the
+ * 8th scanned day covers. A non-repeating event has only its own date
+ * as an occurrence.
  */
 export function hasFutureOccurrence(
   input: { date: string; startTime: string; repeatWeekdays?: number[] },
@@ -93,7 +118,7 @@ export function hasFutureOccurrence(
   }
   const todayIso = toLocalIsoDate(reference);
   const firstIso = input.date > todayIso ? input.date : todayIso;
-  for (let i = 0; i < 7; i++) {
+  for (let i = 0; i < 8; i++) {
     const candidate = addDaysIso(firstIso, i);
     if (!input.repeatWeekdays!.includes(weekdayOf(candidate))) continue;
     if (occurrenceStart(candidate, input.startTime).getTime() > reference.getTime()) return true;

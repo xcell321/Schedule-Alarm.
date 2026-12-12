@@ -159,6 +159,33 @@ test('partial ids are cancelled only on a failed toggle-ON with scheduled ids', 
   assert.equal(shouldCancelPartialIds(failedSome, false), false);
 });
 
+// R7-W7: a failed map write leaves OS ids that were scheduled but never
+// recorded — `scheduled` still reports 0 for them (only recorded ids
+// count), but the outcome carries them as `unrecordedIds`, and that
+// alone is enough to cancel them: the rollback must not need a
+// nonzero `scheduled` to act.
+test('shouldCancelPartialIds is true when only unrecorded ids exist', () => {
+  const failedUnrecorded: ScheduleOutcome = {
+    status: 'failed',
+    scheduled: 0,
+    skippedPast: 0,
+    unrecordedIds: ['a', 'b'],
+  };
+  assert.equal(shouldCancelPartialIds(failedUnrecorded, true), true);
+  // Still gated on a failed toggle-ON: a toggle-OFF never cancels, and
+  // an ok outcome with unrecorded ids (which cannot happen) cancels
+  // nothing either.
+  assert.equal(shouldCancelPartialIds(failedUnrecorded, false), false);
+  assert.equal(
+    shouldCancelPartialIds({ status: 'ok', scheduled: 0, skippedPast: 0, unrecordedIds: ['a'] }, true),
+    false,
+  );
+  assert.equal(
+    shouldCancelPartialIds({ status: 'failed', scheduled: 0, skippedPast: 0, unrecordedIds: [] }, true),
+    false,
+  );
+});
+
 // W33 (C5, pinned here with the chain helpers): a denied toggle-ON
 // rolls the alarm back to OFF, and the chip follows — no future alarm
 // time remains, so the card reads unset.

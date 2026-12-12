@@ -29,11 +29,20 @@ import { formatTime12h } from './parseSchedule';
 import { recordSchedulingOutcome } from './outcomeLog';
 import { MAX_SNOOZE_MINUTES } from './validateEvent';
 import { runExclusive } from './storage';
+import { withTimeout } from './withTimeout';
 import { alarmLabel } from './types';
 import type { AlarmSetting, ScheduleEvent } from './types';
 
 export const ALARM_CHANNEL_ID = 'alarms';
 export const NOTIFICATION_IDS_KEY = '@schedule-alarm/notification-ids/v1';
+
+/**
+ * Bound for every native notification-bridge call (R7-W14): 3 s, below
+ * the 5 s write-queue watchdog, so a hung bridge call is ended by the
+ * timeout — not the watchdog — and the queue entry rejects so the
+ * chain can advance per T6.
+ */
+export const BRIDGE_TIMEOUT_MS = 3_000;
 
 type EventNotificationIds = Record<string, string[]>;
 
@@ -202,7 +211,11 @@ export function findOrphanIds(
 export async function getOsScheduledNotificationIds(): Promise<string[]> {
   const native = await getNativeModules();
   if (native.Platform.OS === 'web') return [];
-  const list = await native.Notifications.getAllScheduledNotificationsAsync();
+  const list = await withTimeout(
+    native.Notifications.getAllScheduledNotificationsAsync(),
+    BRIDGE_TIMEOUT_MS,
+    'getAllScheduledNotificationsAsync',
+  );
   return list.map((n) => n.identifier);
 }
 
@@ -268,16 +281,20 @@ async function writeIdMap(map: EventNotificationIds): Promise<boolean> {
 async function ensureAlarmChannel(native: NativeModules): Promise<boolean> {
   if (native.Platform.OS !== 'android') return true;
   try {
-    await native.Notifications.setNotificationChannelAsync(ALARM_CHANNEL_ID, {
-      name: 'Alarms',
-      importance: native.Notifications.AndroidImportance.MAX,
-      sound: 'default',
-      vibrationPattern: [0, 250, 250, 250],
-      lightColor: '#E8A33D',
-      // Requests DND bypass; the OS only honours it once the user grants
-      // Do Not Disturb access to the app in system settings.
-      bypassDnd: true,
-    });
+    await withTimeout(
+      native.Notifications.setNotificationChannelAsync(ALARM_CHANNEL_ID, {
+        name: 'Alarms',
+        importance: native.Notifications.AndroidImportance.MAX,
+        sound: 'default',
+        vibrationPattern: [0, 250, 250, 250],
+        lightColor: '#E8A33D',
+        // Requests DND bypass; the OS only honours it once the user grants
+        // Do Not Disturb access to the app in system settings.
+        bypassDnd: true,
+      }),
+      BRIDGE_TIMEOUT_MS,
+      'setNotificationChannelAsync',
+    );
     return true;
   } catch {
     // R5-A8 (W56): channel setup failing must not crash scheduling —
@@ -293,7 +310,11 @@ export type PermissionStatus = 'granted' | 'denied' | 'transient';
 
 export async function checkPermission(native: NativeModules): Promise<PermissionStatus> {
   try {
-    const { status } = await native.Notifications.getPermissionsAsync();
+    const { status } = await withTimeout(
+      native.Notifications.getPermissionsAsync(),
+      BRIDGE_TIMEOUT_MS,
+      'getPermissionsAsync',
+    );
     return status === 'granted' ? 'granted' : 'denied';
   } catch {
     return 'transient';
@@ -345,6 +366,11 @@ export type ScheduleOutcome = {
    * failed truthfully instead of cancelling all OS alarms — only a
    * reconcile heals that way. */
   idMapUnreadable?: boolean;
+  /** The ids this pass scheduled but the id-map write never recorded
+   * (R7-W7/D7): `scheduled` still reports 0 for them — only recorded
+   * ids count — but the caller cancels exactly these ids directly via
+   * the native bridge, since no map-based path can see them. */
+  unrecordedIds?: string[];
 };
 
 /**
@@ -472,6 +498,9 @@ export function summarisePartialFailure(args: {
   /** R6-W5: the stored id-map was unreadable, so the single-event
    * path failed without cancelling any OS alarm. */
   idMapUnreadable?: boolean;
+  /** R7-W7/D7: ids that were scheduled but never recorded (the map
+   * write failed) — the caller cancels these directly by id. */
+  unrecordedIds?: string[];
 }): ScheduleOutcome {
   const outcome: ScheduleOutcome = {
     status: 'failed',
@@ -481,6 +510,7 @@ export function summarisePartialFailure(args: {
   if (args.mapWriteFailed) outcome.mapWriteFailed = true;
   if (args.channelFailed) outcome.channelFailed = true;
   if (args.idMapUnreadable) outcome.idMapUnreadable = true;
+  if (args.unrecordedIds !== undefined) outcome.unrecordedIds = args.unrecordedIds;
   return outcome;
 }
 
@@ -568,31 +598,43 @@ async function scheduleOneAlarm(
   alarm: AlarmSetting,
   at: Date,
 ): Promise<string> {
-  return native.Notifications.scheduleNotificationAsync({
-    content: {
-      title: event.title,
-      body: `Alarm — ${formatTime12h(event.startTime)} · ${alarmLabel(alarm.offsetMinutes)}`,
-      // Ringtone choice is stored on the alarm; the channel sound is
-      // 'default' until a custom sound file is bundled (future work).
-      sound: 'default',
-    },
-    trigger: { type: native.Notifications.SchedulableTriggerInputTypes.DATE, date: at },
-  });
+  return withTimeout(
+    native.Notifications.scheduleNotificationAsync({
+      content: {
+        title: event.title,
+        body: `Alarm — ${formatTime12h(event.startTime)} · ${alarmLabel(alarm.offsetMinutes)}`,
+        // Ringtone choice is stored on the alarm; the channel sound is
+        // 'default' until a custom sound file is bundled (future work).
+        sound: 'default',
+      },
+      trigger: { type: native.Notifications.SchedulableTriggerInputTypes.DATE, date: at },
+    }),
+    BRIDGE_TIMEOUT_MS,
+    'scheduleNotificationAsync',
+  );
 }
 
 /**
  * The one cancel loop (R5-A6/S45): cancels each id, best-effort per id
  * — one stale id must not block the rest. Every cancel site calls this
- * instead of carrying its own copy of the loop.
+ * instead of carrying its own copy of the loop. R7-W15: the ids cancel
+ * in parallel — each keeps its own 3 s bound (T7) and its own
+ * try/catch, so one slow or stale id never holds the rest.
  */
 async function cancelNotificationIds(native: NativeModules, ids: string[]): Promise<void> {
-  for (const id of ids) {
-    try {
-      await native.Notifications.cancelScheduledNotificationAsync(id);
-    } catch {
-      // One stale id must not block the rest.
-    }
-  }
+  await Promise.all(
+    ids.map(async (id) => {
+      try {
+        await withTimeout(
+          native.Notifications.cancelScheduledNotificationAsync(id),
+          BRIDGE_TIMEOUT_MS,
+          'cancelScheduledNotificationAsync',
+        );
+      } catch {
+        // One stale id must not block the rest.
+      }
+    }),
+  );
 }
 
 /**
@@ -626,8 +668,20 @@ async function scheduleFreshLocked(
   // already checked by the caller, so healing never runs while denied.
   const osIds = await getOsScheduledNotificationIds();
   await cancelNotificationIds(native, findOrphanIds(osIds, map, ids));
-  for (const { alarm, at } of computeAlarmTimes(event)) {
-    ids.push(await scheduleOneAlarm(native, event, alarm, at));
+  // R7-W15: one event's alarms schedule in parallel — each call keeps
+  // its 3 s bound (T7). Every call settles before any failure is
+  // reported (allSettled, never Promise.all): a single rejection must
+  // not cancel the others, and the ids that did land are collected
+  // first so the caller's catch can record them as partial ids.
+  const times = computeAlarmTimes(event);
+  const results = await Promise.allSettled(
+    times.map(({ alarm, at }) => scheduleOneAlarm(native, event, alarm, at)),
+  );
+  for (const result of results) {
+    if (result.status === 'fulfilled') ids.push(result.value);
+  }
+  for (const result of results) {
+    if (result.status === 'rejected') throw result.reason;
   }
   map[event.id] = ids;
   return writeIdMap(map);
@@ -759,11 +813,15 @@ async function scheduleWithOptionalCancel(
       // not `ids.length`, with the distinct reason. The next save
       // retries, and its heal step (above) cancels this unrecorded set
       // first (S12), so the retry cannot duplicate.
+      // R7-W7: the ids travel on the outcome as `unrecordedIds`, so
+      // the rollback can cancel them directly by id — no map-based
+      // path can see them.
       return summarisePartialFailure({
         granted,
         scheduled: reportedPartialCount(ids.length, mapOk),
         skippedPast: plan.skippedPast,
         mapWriteFailed: true,
+        unrecordedIds: ids,
         channelFailed: channelFailed ? true : undefined,
       });
     }
@@ -789,6 +847,10 @@ async function scheduleWithOptionalCancel(
         scheduled: reportedPartialCount(ids.length, queueRecordOk),
         skippedPast,
         mapWriteFailed: queueRecordOk ? undefined : true,
+        // R7-W7: when the in-queue record failed, the ids are
+        // unrecorded — they travel on the outcome so the rollback can
+        // cancel them directly by id.
+        unrecordedIds: queueRecordOk ? undefined : ids,
         channelFailed: channelFailed ? true : undefined,
       });
     }
@@ -823,32 +885,78 @@ export async function rescheduleEventAlarms(event: ScheduleEvent): Promise<Sched
   return outcome;
 }
 
-/** Cancels every scheduled notification for an event. Safe no-op if none. */
-export async function cancelEventAlarms(event: ScheduleEvent): Promise<void> {
+/**
+ * Result of cancelling one event's alarms (R7-W6/D6): `'ok'` when the
+ * event's recorded alarms were cancelled (or there were none to
+ * cancel); `'failed'` when the stored id-map was unreadable — the OS
+ * alarms were left untouched, so the caller must say so instead of
+ * reporting success. Never throws; the caller decides the user signal.
+ */
+export type CancelOutcome = {
+  status: 'ok' | 'failed';
+  idMapUnreadable?: boolean;
+};
+
+/** Cancels every scheduled notification for an event. Safe no-op if none.
+ * Returns whether the cancel landed: an unreadable id-map is 'failed'
+ * with the flag, never a silent no-op. The map is read BEFORE any
+ * native call — the unreadable decision needs no bridge at all, and
+ * when the map holds no entry for this event there is nothing to
+ * cancel, so no native call is made either. */
+export async function cancelEventAlarms(event: ScheduleEvent): Promise<CancelOutcome> {
   try {
-    const native = await getNativeModules();
-    if (native.Platform.OS === 'web') return;
-    await runExclusive(async () => {
+    return await runExclusive(async (): Promise<CancelOutcome> => {
       const read = await readIdMap();
       if (read.status === 'unreadable') {
         // R6-W5: leave the OS untouched — a single-event cancel must
         // NOT cancel all OS alarms on an unreadable map (see
         // shouldCancelAllOnUnreadableMap): cancelling them all would
         // silence other events. The next granted reconcile heals it.
-        if (!shouldCancelAllOnUnreadableMap('single-event')) return;
+        if (!shouldCancelAllOnUnreadableMap('single-event')) {
+          return { status: 'failed', idMapUnreadable: true };
+        }
         // R5-A5: heal via the OS read-back before acting on the
         // unreadable map — but never while permission is denied: the
         // read-back cannot be trusted then, so leave the OS alone and
         // let the next granted reconcile heal it instead.
-        if (!(await hasPermission(native))) return;
+        const native = await getNativeModules();
+        if (native.Platform.OS === 'web') return { status: 'failed', idMapUnreadable: true };
+        if (!(await hasPermission(native))) return { status: 'failed', idMapUnreadable: true };
         await cancelNotificationIds(native, await getOsScheduledNotificationIds());
         await writeIdMap({});
-        return;
+        return { status: 'ok' };
       }
       const map = read.map;
+      if (!Object.prototype.hasOwnProperty.call(map, event.id)) {
+        // Nothing recorded for this event — nothing to cancel, and no
+        // native call is needed to report that.
+        return { status: 'ok' };
+      }
+      const native = await getNativeModules();
+      if (native.Platform.OS === 'web') return { status: 'ok' };
       await cancelRecordedIdsLocked(native, map, event.id);
       await writeIdMap(map);
+      return { status: 'ok' };
     });
+  } catch {
+    // Never throw to the UI.
+    return { status: 'failed' };
+  }
+}
+
+/**
+ * Cancels OS notifications by id, directly — not via the stored
+ * id-map (R7-W7/D7). For ids a failed map write never recorded: no
+ * map-based path can see them, so the rollback cancels exactly these
+ * ids here. Best-effort per id, like the map-based loop; never throws.
+ * No-op on web and for an empty list.
+ */
+export async function cancelNotificationsByIds(ids: string[]): Promise<void> {
+  if (ids.length === 0) return;
+  try {
+    const native = await getNativeModules();
+    if (native.Platform.OS === 'web') return;
+    await cancelNotificationIds(native, ids);
   } catch {
     // Never throw to the UI.
   }
@@ -860,13 +968,24 @@ export async function cancelEventAlarms(event: ScheduleEvent): Promise<void> {
  * expanded `computeAlarmTimes` for all events, then writes the fresh
  * id-map — the cancel + schedule + write steps run inside the shared
  * write queue, so no concurrent schedule/cancel can interleave a stale
- * map (the plan, permission check, and channel setup run before the
- * queue entry; the OS read-back for orphan-healing runs inside it, and
- * ids scheduled inside this entry are created after that read, so they
+ * map (the permission check and channel setup run before the queue
+ * entry; the OS read-back for orphan-healing runs inside it, and ids
+ * scheduled inside this entry are created after that read, so they
  * are never in the orphan set). Idempotent: a restart never
  * duplicates, and an OS-cleared schedule is rebuilt.
+ *
+ * R7-W2: the events are NOT passed in — they are read from `getEvents`
+ * INSIDE the queue entry, after the pre-queue awaits above. A caller
+ * that captured the list at call time would rebuild from a stale
+ * snapshot: a toggle or save landing while this function awaits
+ * permission/channel would be silently wiped, outcome 'ok'. Reading
+ * inside the entry means the pass always rebuilds from the latest
+ * events — the plan is computed from those fresh events, inside the
+ * entry too, for the same reason.
  */
-export async function reconcileAlarmsInner(events: ScheduleEvent[]): Promise<ScheduleOutcome> {
+export async function reconcileAlarmsInner(
+  getEvents: () => ScheduleEvent[],
+): Promise<ScheduleOutcome> {
   let granted = false;
   let channelFailed: boolean;
   // R5-A9: the plan's counts, hoisted so the outer catch can report
@@ -874,6 +993,10 @@ export async function reconcileAlarmsInner(events: ScheduleEvent[]): Promise<Sch
   // threw (S28: a throwing plan is a failed outcome, never a stale one).
   let skippedPast = 0;
   let pastEvents = 0;
+  // R7-W2: the plan's scheduled count, hoisted with the rest — the
+  // clean-pass outcome below reports it, and the plan now lives
+  // inside the queue entry (see below).
+  let plannedScheduled = 0;
   try {
     const native = await getNativeModules();
     if (native.Platform.OS === 'web') {
@@ -893,11 +1016,6 @@ export async function reconcileAlarmsInner(events: ScheduleEvent[]): Promise<Sch
     if (!granted) {
       return summariseScheduling({ granted: false, scheduled: 0, skippedPast: 0 });
     }
-    // R5-A9: the plan is computed once, after the permission check,
-    // inside the try (S4/S28) — see scheduleWithOptionalCancel.
-    const plan = planReconciliation(events);
-    skippedPast = plan.skippedPast;
-    pastEvents = plan.pastEvents;
     channelFailed = !(await ensureAlarmChannel(native));
     let scheduled = 0;
     let partialFailed = false;
@@ -917,6 +1035,16 @@ export async function reconcileAlarmsInner(events: ScheduleEvent[]): Promise<Sch
     let inFlightEventId: string | null = null;
     let inFlightIds: string[] = [];
     await runExclusive(async () => {
+      // R7-W2: the events are read HERE, inside the entry — never
+      // captured at call time — and the plan is built from them, so
+      // the dirty-check and the schedule loop below both see the
+      // latest events even when a toggle/save landed during the
+      // pre-queue awaits above.
+      const events = getEvents();
+      const plan = planReconciliation(events);
+      skippedPast = plan.skippedPast;
+      pastEvents = plan.pastEvents;
+      plannedScheduled = plan.scheduled;
       const read = await readIdMap();
       // R5-A5: an unreadable map is `{}` here — every OS id is then an
       // orphan the heal below cancels, and the fresh schedule rebuilds
@@ -961,8 +1089,22 @@ export async function reconcileAlarmsInner(events: ScheduleEvent[]): Promise<Sch
           const ids: string[] = [];
           inFlightEventId = event.id;
           inFlightIds = ids;
-          for (const { alarm, at } of computeAlarmTimes(event)) {
-            ids.push(await scheduleOneAlarm(native, event, alarm, at));
+          // R7-W15: one event's alarms schedule in parallel (each keeps
+          // its 3 s bound, T7); the loop stays sequential per event, so
+          // peak concurrency stays bounded to one event's alarms.
+          // allSettled, never Promise.all: a single rejection must not
+          // cancel the others, and the ids that did land are collected
+          // first so the catch below can record them as partial ids.
+          const results = await Promise.allSettled(
+            computeAlarmTimes(event).map(({ alarm, at }) =>
+              scheduleOneAlarm(native, event, alarm, at),
+            ),
+          );
+          for (const result of results) {
+            if (result.status === 'fulfilled') ids.push(result.value);
+          }
+          for (const result of results) {
+            if (result.status === 'rejected') throw result.reason;
           }
           freshMap[event.id] = ids;
           scheduled += ids.length;
@@ -1001,8 +1143,8 @@ export async function reconcileAlarmsInner(events: ScheduleEvent[]): Promise<Sch
       return summariseScheduling({
         granted,
         scheduled: 0,
-        skippedPast: plan.skippedPast,
-        pastEvents: plan.pastEvents,
+        skippedPast,
+        pastEvents,
         readBackFailed: true,
         channelFailed: channelFailed ? true : undefined,
       });
@@ -1011,9 +1153,9 @@ export async function reconcileAlarmsInner(events: ScheduleEvent[]): Promise<Sch
       // R5-A7: nothing changed — the plan's counts ARE the live counts.
       return summariseScheduling({
         granted,
-        scheduled: plan.scheduled,
-        skippedPast: plan.skippedPast,
-        pastEvents: plan.pastEvents,
+        scheduled: plannedScheduled,
+        skippedPast,
+        pastEvents,
         osPendingCount,
         channelFailed: channelFailed ? true : undefined,
       });
@@ -1022,7 +1164,7 @@ export async function reconcileAlarmsInner(events: ScheduleEvent[]): Promise<Sch
       return summarisePartialFailure({
         granted,
         scheduled,
-        skippedPast: plan.skippedPast,
+        skippedPast,
         mapWriteFailed: catchMapWriteFailed ? true : undefined,
         channelFailed: channelFailed ? true : undefined,
       });
@@ -1030,8 +1172,8 @@ export async function reconcileAlarmsInner(events: ScheduleEvent[]): Promise<Sch
     return summariseScheduling({
       granted,
       scheduled,
-      skippedPast: plan.skippedPast,
-      pastEvents: plan.pastEvents,
+      skippedPast,
+      pastEvents,
       osPendingCount,
       channelFailed: channelFailed ? true : undefined,
     });
@@ -1049,11 +1191,27 @@ export async function reconcileAlarmsInner(events: ScheduleEvent[]): Promise<Sch
  * `reconcileAlarmsInner`). The outcome is persisted as the last
  * outcome (R5-E2/S10) and a failure is logged (S39) — recording never
  * throws, so it cannot break the outcome the caller sees.
+ *
+ * R7-W2: the events come from `getEvents`, invoked INSIDE the queue
+ * entry by `reconcileAlarmsInner` — callers pass a thunk over the
+ * latest list (e.g. `() => eventsRef.current`), never a snapshot
+ * captured at call time.
  */
-export async function reconcileAlarms(events: ScheduleEvent[]): Promise<ScheduleOutcome> {
-  const outcome = await reconcileAlarmsInner(events);
+export async function reconcileAlarmsFresh(
+  getEvents: () => ScheduleEvent[],
+): Promise<ScheduleOutcome> {
+  const outcome = await reconcileAlarmsInner(getEvents);
   await recordSchedulingOutcome(outcome);
   return outcome;
+}
+
+/**
+ * Reconciles the OS schedule with the given events. Kept for existing
+ * callers/tests — delegates to the fresh entry with a thunk returning
+ * the passed list, so behaviour is unchanged.
+ */
+export async function reconcileAlarms(events: ScheduleEvent[]): Promise<ScheduleOutcome> {
+  return reconcileAlarmsFresh(() => events);
 }
 
 /** Stored snooze ids, one per event (R5-E4/S41): the id of the latest
@@ -1133,17 +1291,21 @@ export async function scheduleSnooze(
     if (native.Platform.OS === 'web') return null;
     if (!(await hasPermission(native))) return null;
     await ensureAlarmChannel(native);
-    const id = await native.Notifications.scheduleNotificationAsync({
-      content: {
-        title: event.title,
-        body: `Alarm — ${formatTime12h(event.startTime)} · snoozed ${minutes} min`,
-        sound: 'default',
-      },
-      trigger: {
-        type: native.Notifications.SchedulableTriggerInputTypes.DATE,
-        date: new Date(Date.now() + minutes * MS_PER_MINUTE),
-      },
-    });
+    const id = await withTimeout(
+      native.Notifications.scheduleNotificationAsync({
+        content: {
+          title: event.title,
+          body: `Alarm — ${formatTime12h(event.startTime)} · snoozed ${minutes} min`,
+          sound: 'default',
+        },
+        trigger: {
+          type: native.Notifications.SchedulableTriggerInputTypes.DATE,
+          date: new Date(Date.now() + minutes * MS_PER_MINUTE),
+        },
+      }),
+      BRIDGE_TIMEOUT_MS,
+      'scheduleNotificationAsync',
+    );
     // Best-effort: a failed record must not turn a scheduled snooze
     // into a null — the returned id is still the live one.
     await recordSnoozeId(event.id, id);

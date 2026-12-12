@@ -1,7 +1,8 @@
-import { useRef, useState } from 'react';
-import { Alert, KeyboardAvoidingView, Platform, Pressable, SafeAreaView, ScrollView, Text, TextInput, View } from 'react-native';
+import { useEffect, useRef, useState } from 'react';
+import { Alert, BackHandler, KeyboardAvoidingView, Platform, Pressable, SafeAreaView, ScrollView, Text, TextInput, View } from 'react-native';
 import type { AlarmSetting, ScheduleEvent } from '../lib/types';
 import type { ScheduleOutcome } from '../lib/notifications';
+import { requestDiscardConfirmation, shouldPromptDiscard } from '../lib/discardPrompt';
 import { alarmLabel, newAlarm, OFFSET_OPTIONS, RINGTONES } from '../lib/types';
 import { formatTime12h } from '../lib/parseSchedule';
 import { createSaveGuard } from '../lib/detailForm';
@@ -39,18 +40,29 @@ export default function AlarmSettingsScreen({ event, onBack, onSave, scheduleOut
 
   /** R6 W11: Back prompts only when the alarms differ from the saved
    * event — a clean Back goes straight back, like Detail's discard
-   * prompt (EventDetailScreen) but for alarm edits. */
+   * prompt (EventDetailScreen) but for alarm edits. R7-W9: the prompt
+   * itself is the one shared helper, so the copy matches every other
+   * back path. */
   const isDirty = JSON.stringify(alarms) !== JSON.stringify(event.alarms);
   const handleBack = () => {
-    if (!isDirty) {
-      onBack();
-      return;
-    }
-    Alert.alert('Discard changes?', 'Your unsaved alarm changes will be lost.', [
-      { text: 'Cancel', style: 'cancel' },
-      { text: 'Discard', style: 'destructive', onPress: onBack },
-    ]);
+    requestDiscardConfirmation(isDirty, onBack);
   };
+
+  /** R7-W9: Android hardware Back goes through the same shared discard
+   * prompt as the header Back — before this the screen had 0
+   * BackHandler hits, so a dirty hardware Back went straight to Detail
+   * with no prompt. A clean Back returns false so App's handler
+   * navigates back to Detail. */
+  useEffect(() => {
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (shouldPromptDiscard(isDirty)) {
+        requestDiscardConfirmation(isDirty, onBack);
+        return true;
+      }
+      return false;
+    });
+    return () => sub.remove();
+  }, [isDirty, onBack]);
 
   const updateAlarm = (id: string, patch: Partial<AlarmSetting>) =>
     setAlarms((prev) =>

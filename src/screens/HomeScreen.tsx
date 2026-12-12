@@ -1,9 +1,12 @@
-import { useEffect, useMemo, useState } from 'react';
-import { AppState, Platform, Pressable, SafeAreaView, ScrollView, Text, View } from 'react-native';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import type { ReactNode } from 'react';
+import { Animated, AppState, Platform, Pressable, SafeAreaView, ScrollView, Text, View } from 'react-native';
 import * as Linking from 'expo-linking';
 import type { AlarmSetting, ScheduleEvent } from '../lib/types';
 import type { ScheduleOutcome } from '../lib/notifications';
-import { formatDateLong } from '../lib/parseSchedule';
+import { formatDateLong, formatTime12h } from '../lib/parseSchedule';
+import { loadLastOutcome, loadPersistedFailureLog, type FailureRecord, type PersistedOutcome } from '../lib/outcomeLog';
+import { MS_PER_MINUTE } from '../lib/constants';
 import { computeUpcoming, occursOn, ringTimeDisplay } from '../lib/alarmTimes';
 import { addDaysIso, monthGridFor, toLocalIsoDate, weekDates } from '../lib/dates';
 import BottomNav, { type NavTab } from '../components/BottomNav';
@@ -16,6 +19,33 @@ import { greetingForNow } from '../lib/greeting';
 
 // Monday-first weekday labels for the week strip (weekDates is Monday-first).
 const WEEKDAY_LABELS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+
+/** Milliseconds in one day, from the shared minute constant (S30). */
+const MS_PER_DAY = 24 * 60 * MS_PER_MINUTE;
+/** Alarm horizon in days — matches `DEFAULT_HORIZON_DAYS` in
+ * `alarmTimes.ts`: alarms are scheduled at most this far out. */
+const ALARM_HORIZON_DAYS = 28;
+/** Warn this many days before the scheduled horizon runs out (R7 W19). */
+const HORIZON_WARNING_DAYS = 3;
+
+/**
+ * R7-W18 (D8): one list item's entrance — fade + small slide, 250 ms,
+ * delayed 40 ms per index, total added delay capped at 300 ms. Home
+ * event cards only; the week strip, month grid, and alarm rows are
+ * out of scope.
+ */
+function StaggeredItem({ index, children }: { index: number; children: ReactNode }) {
+  const opacity = useRef(new Animated.Value(0)).current;
+  const translateY = useRef(new Animated.Value(8)).current;
+  useEffect(() => {
+    const delay = Math.min(index * 40, 300);
+    Animated.parallel([
+      Animated.timing(opacity, { toValue: 1, duration: 250, delay, useNativeDriver: true }),
+      Animated.timing(translateY, { toValue: 0, duration: 250, delay, useNativeDriver: true }),
+    ]).start();
+  }, [index, opacity, translateY]);
+  return <Animated.View style={{ opacity, transform: [{ translateY }] }}>{children}</Animated.View>;
+}
 
 type Props = {
   events: ScheduleEvent[];
@@ -39,6 +69,30 @@ export default function HomeScreen({ events, onOpenEvent, onAdd, onToggleAlarm, 
   });
   // Result of the last "Check alarm permissions" tap; null until checked.
   const [permissionResult, setPermissionResult] = useState<boolean | null>(null);
+  /** R7-W20 (D4): persisted scheduling-failure ring, read on mount and
+   * on foreground — the in-memory ring alone died with the process. */
+  const [failureHistory, setFailureHistory] = useState<FailureRecord[]>([]);
+  /** R7-W19 code-only half: the last persisted scheduling outcome,
+   * whose timestamp is the last re-plan — the horizon runs out 28
+   * days after it. Read on mount and on foreground, with the history. */
+  const [lastOutcome, setLastOutcome] = useState<PersistedOutcome | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    const loadHistory = async () => {
+      const records = await loadPersistedFailureLog();
+      if (!cancelled) setFailureHistory(records);
+      const outcome = await loadLastOutcome();
+      if (!cancelled) setLastOutcome(outcome);
+    };
+    void loadHistory();
+    const sub = AppState.addEventListener('change', (state) => {
+      if (state === 'active') void loadHistory();
+    });
+    return () => {
+      cancelled = true;
+      sub.remove();
+    };
+  }, []);
   /** Clock tick (W8): "Upcoming alarms" recomputes as time passes,
    * not only when the events change — a row leaves once its ring time
    * is past. Refreshed every 30s and on foreground. */
@@ -112,6 +166,20 @@ export default function HomeScreen({ events, onOpenEvent, onAdd, onToggleAlarm, 
   const isToday = selectedDate === toLocalIsoDate(new Date());
   const dayHeading = isToday ? 'Today' : formatDateLong(selectedDate);
 
+  /** R7-W19 code-only half: true when the last successful re-plan is
+   * within 3 days of its 28-day horizon running out (or already past
+   * it) — computed from the persisted outcome's timestamp + today,
+   * never hardcoded. Only when alarms were actually scheduled; a
+   * failed/denied outcome already has its own banner. A fresh
+   * reconcile on open moves the horizon out and clears this. */
+  const horizonExpiring = useMemo(() => {
+    if (lastOutcome === null || lastOutcome.status !== 'ok' || lastOutcome.scheduled <= 0) return false;
+    const reconciledAt = new Date(lastOutcome.at).getTime();
+    if (Number.isNaN(reconciledAt)) return false;
+    const expiry = reconciledAt + ALARM_HORIZON_DAYS * MS_PER_DAY;
+    return expiry - now.getTime() <= HORIZON_WARNING_DAYS * MS_PER_DAY;
+  }, [lastOutcome, now]);
+
   return (
     <SafeAreaView style={{ flex: 1, backgroundColor: colors.bg }}>
       <ScrollView contentContainerStyle={{ padding: spacing.lg, paddingBottom: 120 }}>
@@ -165,6 +233,25 @@ export default function HomeScreen({ events, onOpenEvent, onAdd, onToggleAlarm, 
 
         {tab === 'home' && (
           <>
+            {/* R7-W19 code-only half: non-blocking horizon warning — the
+            scheduled alarms only reach 28 days past the last re-plan. */}
+            {horizonExpiring && (
+              <View
+                accessibilityRole="alert"
+                style={{
+                  backgroundColor: colors.amberSoft,
+                  borderRadius: 18,
+                  paddingVertical: 10,
+                  paddingHorizontal: 16,
+                  alignItems: 'center',
+                  marginTop: 12,
+                }}
+              >
+                <Text style={{ fontSize: 13, color: colors.navy, textAlign: 'center' }}>
+                  Open the app soon — your alarms only reach 28 days ahead.
+                </Text>
+              </View>
+            )}
             <View style={{ flexDirection: 'row', alignItems: 'center', marginTop: 24 }}>
               <Pressable
                 onPress={() => shiftWeek(-7)}
@@ -258,12 +345,13 @@ export default function HomeScreen({ events, onOpenEvent, onAdd, onToggleAlarm, 
               </View>
             ) : (
               dayEvents.map((event, i) => (
-                <EventCard
-                  key={event.id}
-                  event={event}
-                  accent={i % 2 === 0 ? 'navy' : 'amber'}
-                  onPress={() => onOpenEvent(event)}
-                />
+                <StaggeredItem key={event.id} index={i}>
+                  <EventCard
+                    event={event}
+                    accent={i % 2 === 0 ? 'navy' : 'amber'}
+                    onPress={() => onOpenEvent(event)}
+                  />
+                </StaggeredItem>
               ))
             )}
 
@@ -302,6 +390,47 @@ export default function HomeScreen({ events, onOpenEvent, onAdd, onToggleAlarm, 
                   </View>
                 ))}
               </>
+            )}
+
+            {/* R7-W20 (D4): alarm history — the persisted failure ring,
+            latest first; no new screen, one section on Home. */}
+            <Text style={{ fontSize: 18, fontWeight: '700', color: colors.ink, marginTop: 16, marginBottom: 12 }}>
+              Alarm history
+            </Text>
+            {failureHistory.length === 0 ? (
+              <View
+                style={{
+                  backgroundColor: colors.card,
+                  borderRadius: radius.md,
+                  borderWidth: 1,
+                  borderColor: colors.border,
+                  padding: 16,
+                  marginBottom: 12,
+                  ...shadow,
+                }}
+              >
+                <Text style={{ fontSize: 14, color: colors.muted }}>No failed alarms recorded</Text>
+              </View>
+            ) : (
+              [...failureHistory].reverse().map((record, i) => (
+                <View
+                  key={`${record.at}-${i}`}
+                  style={{
+                    backgroundColor: colors.card,
+                    borderRadius: radius.md,
+                    borderWidth: 1,
+                    borderColor: colors.border,
+                    padding: 16,
+                    marginBottom: 12,
+                    ...shadow,
+                  }}
+                >
+                  <Text style={{ fontSize: 14, fontWeight: '600', color: colors.ink }}>
+                    {formatDateLong(record.at.slice(0, 10))} · {formatTime12h(record.at.slice(11, 16))}
+                  </Text>
+                  <Text style={{ fontSize: 13, color: colors.muted, marginTop: 2 }}>{record.reason}</Text>
+                </View>
+              ))
             )}
 
             {/* DND note + honest limit */}

@@ -3,11 +3,15 @@ import assert from 'node:assert/strict';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import {
   clearFailureLog,
+  FAILURE_LOG_KEY,
   failureReasonFor,
   getFailureLog,
   loadLastOutcome,
+  loadPersistedFailureLog,
   logSchedulingFailure,
+  MAX_FAILURE_LOG_ENTRIES,
   OUTCOME_KEY,
+  persistFailureLog,
   recordSchedulingOutcome,
   saveLastOutcome,
 } from '../outcomeLog';
@@ -137,4 +141,70 @@ test('saveLastOutcome returns false instead of throwing when storage fails (S10)
     await saveLastOutcome({ status: 'ok', scheduled: 1, skippedPast: 0 }),
     false,
   );
+});
+
+// ---------------------------------------------------------------------------
+// R7 W20 (lib part): the failure ring is persisted, not just in-memory
+// ---------------------------------------------------------------------------
+
+test('the failure ring survives a reload (R7 W20)', async (t) => {
+  patchStore(t);
+  logSchedulingFailure('first failure');
+  logSchedulingFailure('second failure');
+  assert.equal(await persistFailureLog(), true);
+
+  // The record is on disk, not in module memory: emptying the
+  // in-memory ring — the reload — still returns both records.
+  clearFailureLog();
+  assert.deepEqual(getFailureLog(), []);
+
+  const reloaded = await loadPersistedFailureLog();
+  assert.equal(reloaded.length, 2);
+  assert.equal(reloaded[0].reason, 'first failure');
+  assert.equal(reloaded[1].reason, 'second failure');
+  assert.ok(reloaded[0].at <= reloaded[1].at, 'oldest first');
+});
+
+test('a corrupt persisted log loads as empty (R7 W20)', async (t) => {
+  const store = patchStore(t);
+  store.set(FAILURE_LOG_KEY, 'not json{');
+  assert.deepEqual(await loadPersistedFailureLog(), []);
+
+  store.set(FAILURE_LOG_KEY, JSON.stringify({ status: 'nope' }));
+  assert.deepEqual(await loadPersistedFailureLog(), []);
+
+  store.set(FAILURE_LOG_KEY, JSON.stringify(['not a record']));
+  assert.deepEqual(await loadPersistedFailureLog(), []);
+});
+
+test('persisted failure log is capped at 20, oldest first (R7 W20)', async (t) => {
+  patchStore(t);
+  for (let i = 0; i < 21; i += 1) {
+    logSchedulingFailure(`failure ${i}`);
+  }
+  assert.equal(await persistFailureLog(), true);
+  clearFailureLog();
+
+  const reloaded = await loadPersistedFailureLog();
+  assert.equal(reloaded.length, MAX_FAILURE_LOG_ENTRIES);
+  assert.equal(reloaded[0].reason, 'failure 1');
+  assert.equal(reloaded[MAX_FAILURE_LOG_ENTRIES - 1].reason, 'failure 20');
+});
+
+test('recordSchedulingOutcome persists the ring when it logs a failure (R7 W20)', async (t) => {
+  patchStore(t);
+  assert.equal(
+    await recordSchedulingOutcome({
+      status: 'failed',
+      scheduled: 0,
+      skippedPast: 0,
+      readBackFailed: true,
+    }),
+    true,
+  );
+  clearFailureLog();
+
+  const reloaded = await loadPersistedFailureLog();
+  assert.equal(reloaded.length, 1);
+  assert.match(reloaded[0].reason, /read-back/i);
 });

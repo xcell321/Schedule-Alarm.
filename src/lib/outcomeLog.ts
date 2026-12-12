@@ -13,6 +13,12 @@ import type { ScheduleOutcome } from './notifications';
 
 export const OUTCOME_KEY = '@schedule-alarm/last-outcome/v1';
 
+/** Key for the persisted failure-log ring (R7 W20): the in-memory ring
+ * alone died with the process, and the single last outcome was
+ * overwritten by the next clean reconcile — the ring now survives a
+ * restart so the Home history section has something to show. */
+export const FAILURE_LOG_KEY = '@schedule-alarm/failure-log/v1';
+
 /** A `ScheduleOutcome` with the wall-clock time it was recorded. */
 export interface PersistedOutcome extends ScheduleOutcome {
   at: string;
@@ -113,6 +119,65 @@ export function clearFailureLog(): void {
 }
 
 /**
+ * Pure parse of a stored failure log (R7 W20): returns the records,
+ * oldest first, capped at `MAX_FAILURE_LOG_ENTRIES` (a stored ring
+ * longer than the cap keeps its most recent entries — oldest drops,
+ * same as the in-memory ring). Missing / corrupt / wrong-shaped
+ * payloads — or entries without a string `at` and `reason` — parse
+ * to `[]`, never throw.
+ */
+export function parseFailureLog(raw: string | null): FailureRecord[] {
+  if (!raw) return [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(parsed)) return [];
+  const records: FailureRecord[] = [];
+  for (const entry of parsed) {
+    if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) return [];
+    const record = entry as Record<string, unknown>;
+    if (typeof record.at !== 'string' || record.at === '') return [];
+    if (typeof record.reason !== 'string') return [];
+    records.push({ at: record.at, reason: record.reason });
+  }
+  if (records.length > MAX_FAILURE_LOG_ENTRIES) {
+    records.splice(0, records.length - MAX_FAILURE_LOG_ENTRIES);
+  }
+  return records;
+}
+
+/**
+ * Persists the in-memory failure ring (R7 W20). Never throws — false
+ * when the write failed. The ring is already capped by
+ * `logSchedulingFailure`, so what lands is at most 20 records.
+ */
+export async function persistFailureLog(): Promise<boolean> {
+  try {
+    await AsyncStorage.setItem(FAILURE_LOG_KEY, JSON.stringify(failureLog));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Reads the persisted failure ring back, oldest first, capped at 20
+ * (R7 W20). Corrupt data loads as `[]`. Never throws.
+ */
+export async function loadPersistedFailureLog(): Promise<FailureRecord[]> {
+  let raw: string | null;
+  try {
+    raw = await AsyncStorage.getItem(FAILURE_LOG_KEY);
+  } catch {
+    return [];
+  }
+  return parseFailureLog(raw);
+}
+
+/**
  * Records one scheduling attempt: persists it as the last outcome,
  * and logs it when it failed. Returns whether the persist succeeded.
  * Never throws.
@@ -120,6 +185,10 @@ export function clearFailureLog(): void {
 export async function recordSchedulingOutcome(outcome: ScheduleOutcome): Promise<boolean> {
   if (outcome.status === 'failed') {
     logSchedulingFailure(failureReasonFor(outcome));
+    // R7 W20: the ring is persisted whenever a failure is logged, so
+    // the record survives a restart instead of dying with the process.
+    // Best-effort — a failed ring write never breaks the outcome save.
+    await persistFailureLog();
   }
   return saveLastOutcome(outcome);
 }

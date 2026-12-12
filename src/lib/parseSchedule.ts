@@ -86,8 +86,18 @@ function findTime(line: string): FoundTime | null {
   if (range && rangeHasMarker) {
     const endAmpm = range[6] ?? range[3];
     const startAmpm = range[3] ?? range[6];
-    const start = to24(Number(range[1]), Number(range[2] ?? 0), startAmpm);
+    let start = to24(Number(range[1]), Number(range[2] ?? 0), startAmpm);
     const end = to24(Number(range[4]), Number(range[5] ?? 0), endAmpm);
+    // "11:00 - 1:00 PM": only the end carries AM/PM, so the start inherits
+    // PM — but 11 PM is after 1 PM, so the range really means 11 AM–1 PM.
+    // Fall back to AM for the start when that yields start < end.
+    if (
+      start && end && range[3] === undefined && range[6] !== undefined &&
+      range[6].toLowerCase() === 'pm' && start > end
+    ) {
+      const amStart = to24(Number(range[1]), Number(range[2] ?? 0), 'am');
+      if (amStart && amStart < end) start = amStart;
+    }
     if (start && end) {
       // Zero-padded "HH:MM" compares chronologically, so an end earlier
       // than the start means it wrapped past midnight.
@@ -165,25 +175,62 @@ function findDate(line: string, baseDate: Date): { iso: string; span: [number, n
  * "Th" is Thursday only (never Tue+Thu). A lone "U" is Sunday, and the
  * standalone two-letter code "SU" is Sunday too — but inside a longer
  * code the letters stay separate, so "MTWHFSU" is the full week.
+ *
+ * A token counts only if it is a known day code (KNOWN_DAY_CODES) AND it
+ * is not a course code: a code immediately followed by a number ("MUS 101",
+ * "HUM 101") is a course, never a repeat. All tokens are scanned; the
+ * first token passing both guards wins, so "MUS 101 MWF" yields MWF.
+ * Words merely made of day letters ("MUSH") are not in the allowlist and
+ * never count. The span of the winning token is returned so the caller
+ * removes exactly that token from the title.
  */
-function parseLetterCodes(text: string): number[] {
-  const found: number[] = [];
-  const m = /\b([MTWHFSU]{2,7})\b/i.exec(text);
-  if (!m) return found;
-  const code = m[1].toUpperCase();
-  if (code === 'SU') return [0];
-  for (let i = 0; i < code.length; i++) {
-    const ch = code[i];
-    if (ch === 'M') found.push(1);
-    else if (ch === 'T') {
-      if (code[i + 1] === 'H') { found.push(4); i++; } else found.push(2);
-    } else if (ch === 'W') found.push(3);
-    else if (ch === 'H') found.push(4);
-    else if (ch === 'F') found.push(5);
-    else if (ch === 'S') found.push(6);
-    else if (ch === 'U') found.push(0);
+const KNOWN_DAY_CODES = [
+  'M', 'T', 'W', 'H', 'F', 'S', 'U',
+  'MW', 'MF', 'WF', 'MWF', 'TTh',
+  'MTW', 'MTWF', 'MTWHF', 'MTWHFS', 'MTWHFSU',
+  // 'MTWTH' is not in the plan's list, but the B1 pin "MTWTh 8:00 AM"
+  // (Mon–Thu) predates this round and must keep passing.
+  'MTWTH',
+  'TH', 'SU',
+];
+const KNOWN_DAY_CODES_UPPER = new Set(KNOWN_DAY_CODES.map((c) => c.toUpperCase()));
+
+/** True when the text right after a token starts a course number, not a time. */
+function followedByCourseNumber(text: string, tokenEnd: number): boolean {
+  const rest = text.slice(tokenEnd);
+  const m = /^\s*(\d+)/.exec(rest);
+  if (!m) return false;
+  const after = rest.slice(m[0].length);
+  // A number that starts a time ("8:00", "8 AM") is not a course number,
+  // so "MWF 8:00 AM" still counts as MWF.
+  if (/^:/.test(after)) return false;
+  if (/^\s*(am|pm)\b/i.test(after)) return false;
+  return true;
+}
+
+function parseLetterCodes(text: string): { days: number[]; span: [number, number] | null } {
+  for (const m of text.matchAll(/\b([MTWHFSU]{1,7})\b/gi)) {
+    const code = m[1].toUpperCase();
+    if (!KNOWN_DAY_CODES_UPPER.has(code)) continue;
+    const end = (m.index ?? 0) + m[0].length;
+    if (followedByCourseNumber(text, end)) continue;
+    const span: [number, number] = [m.index ?? 0, end];
+    if (code === 'SU') return { days: [0], span };
+    const found: number[] = [];
+    for (let i = 0; i < code.length; i++) {
+      const ch = code[i];
+      if (ch === 'M') found.push(1);
+      else if (ch === 'T') {
+        if (code[i + 1] === 'H') { found.push(4); i++; } else found.push(2);
+      } else if (ch === 'W') found.push(3);
+      else if (ch === 'H') found.push(4);
+      else if (ch === 'F') found.push(5);
+      else if (ch === 'S') found.push(6);
+      else if (ch === 'U') found.push(0);
+    }
+    return { days: found, span };
   }
-  return found;
+  return { days: [], span: null };
 }
 
 function findRepeat(text: string): { days: number[]; span: [number, number] | null } {
@@ -212,9 +259,8 @@ function findRepeat(text: string): { days: number[]; span: [number, number] | nu
   }
 
   const letters = parseLetterCodes(text);
-  if (letters.length > 0) {
-    const m2 = /\b([MTWHFSU]{2,7})\b/i.exec(text)!;
-    return { days: [...new Set(letters)].sort((a, b) => a - b), span: [m2.index, m2.index + m2[0].length] };
+  if (letters.days.length > 0 && letters.span) {
+    return { days: [...new Set(letters.days)].sort((a, b) => a - b), span: letters.span };
   }
 
   if (/\bevery\s+day\b/i.test(text)) return { days: [0, 1, 2, 3, 4, 5, 6], span: null };
