@@ -24,7 +24,7 @@
 
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { computeAlarmTimes, hasFutureOccurrence } from './alarmTimes';
-import { MS_PER_MINUTE } from './constants';
+import { MS_PER_MINUTE, RECONCILE_BRIDGE_CONCURRENCY, RECONCILE_CHUNK_EVENTS } from './constants';
 import { formatTime12h } from './parseSchedule';
 import { recordSchedulingOutcome } from './outcomeLog';
 import { MAX_SNOOZE_MINUTES } from './validateEvent';
@@ -206,10 +206,14 @@ export function findOrphanIds(
  * because `[]` means "nothing scheduled" and would let reconcile heal
  * live alarms it cannot see. `[]` on web only (no OS schedule there).
  * Not called from any node test except the surfacing test (the native
- * import itself rejects under node — the bridge boundary).
+ * import itself rejects under node — the bridge boundary). The optional
+ * `injected` parameter is the test seam (same shape as
+ * `requestAlarmPermissionsDetailed`); production callers omit it.
  */
-export async function getOsScheduledNotificationIds(): Promise<string[]> {
-  const native = await getNativeModules();
+export async function getOsScheduledNotificationIds(
+  injected?: NativeModules,
+): Promise<string[]> {
+  const native = injected ?? (await getNativeModules());
   if (native.Platform.OS === 'web') return [];
   const list = await withTimeout(
     native.Notifications.getAllScheduledNotificationsAsync(),
@@ -325,27 +329,41 @@ async function hasPermission(native: NativeModules): Promise<boolean> {
   return (await checkPermission(native)) === 'granted';
 }
 
-/** Asks the user for notification permission. Returns true if granted.
+/** Asks the user for notification permission. Returns the detailed
+ * outcome (R9-W9): `'granted'` only when the OS says granted,
+ * `'denied'` only when the OS/dialog says denied, `'transient'` when
+ * the bounded silent read times out or throws before any answer — a
+ * transient failure is never a denial, so the caller may ask again.
  * Only the silent permission read is bounded (R8-W3): the system dialog
  * may take the user longer than BRIDGE_TIMEOUT_MS to answer, so the
  * request stays raw and is never cut off. The optional `injected`
  * parameter is the test seam (same shape as checkPermission(native));
  * production callers omit it and the lazy loader runs. */
-export async function requestAlarmPermissions(injected?: NativeModules): Promise<boolean> {
+export async function requestAlarmPermissionsDetailed(
+  injected?: NativeModules,
+): Promise<PermissionStatus> {
   try {
     const native = injected ?? (await getNativeModules());
-    if (native.Platform.OS === 'web') return false;
+    if (native.Platform.OS === 'web') return 'denied';
     const current = await withTimeout(
       native.Notifications.getPermissionsAsync(),
       BRIDGE_TIMEOUT_MS,
       'getPermissionsAsync',
     );
-    if (current.status === 'granted') return true;
+    if (current.status === 'granted') return 'granted';
     const requested = await native.Notifications.requestPermissionsAsync();
-    return requested.status === 'granted';
+    return requested.status === 'granted' ? 'granted' : 'denied';
   } catch {
-    return false;
+    return 'transient';
   }
+}
+
+/** Boolean wrapper for `requestAlarmPermissionsDetailed`: true only
+ * on `'granted'`. Kept for its existing callers (Home permission
+ * card); new callers that must tell transient from denied use the
+ * detailed function. */
+export async function requestAlarmPermissions(injected?: NativeModules): Promise<boolean> {
+  return (await requestAlarmPermissionsDetailed(injected)) === 'granted';
 }
 
 /** Truthful outcome of a scheduling attempt: what happened, how many
@@ -999,28 +1017,75 @@ export async function cancelNotificationsByIds(ids: string[]): Promise<void> {
 }
 
 /**
- * Reconciles the OS schedule with the stored events, in one pass:
- * cancels every id in the stored id-map, schedules fresh from the
- * expanded `computeAlarmTimes` for all events, then writes the fresh
- * id-map — the cancel + schedule + write steps run inside the shared
- * write queue, so no concurrent schedule/cancel can interleave a stale
- * map (the permission check and channel setup run before the queue
- * entry; the OS read-back for orphan-healing runs inside it, and ids
- * scheduled inside this entry are created after that read, so they
- * are never in the orphan set). Idempotent: a restart never
- * duplicates, and an OS-cleared schedule is rebuilt.
+ * Counts the recorded ids in an id-map — the reported `scheduled`
+ * count for a reconcile chunk (R9 W11): only ids in a map that was
+ * actually written count (R5-A3).
+ */
+function countMapIds(map: EventNotificationIds): number {
+  return Object.values(map).reduce((total, ids) => total + ids.length, 0);
+}
+
+/**
+ * Writes back one reconcile chunk's partial id-map (R9 W11): the
+ * chunk's entries are merged into the stored map — never an
+ * overwrite — so a save or reschedule that landed between chunks
+ * keeps its entry instead of being silently dropped by a later
+ * chunk's write. Entries for events the pass no longer lists
+ * (`goneKeys`, whose stale ids the setup entry already cancelled)
+ * are dropped, so the map still converges to the current list.
+ * An unreadable stored map falls back to the chunk map alone (the
+ * old reconcile treated an unreadable map as `{}` the same way).
+ * Returns whether the write landed (R5-A3: only recorded ids count).
+ */
+async function writeChunkMap(
+  chunkMap: EventNotificationIds,
+  goneKeys: string[],
+): Promise<boolean> {
+  const read = await readIdMap();
+  if (read.status === 'unreadable') return writeIdMap(chunkMap);
+  const merged: EventNotificationIds = { ...read.map };
+  for (const key of goneKeys) delete merged[key];
+  for (const [key, ids] of Object.entries(chunkMap)) merged[key] = ids;
+  return writeIdMap(merged);
+}
+
+/**
+ * Reconciles the OS schedule with the stored events, in chunks:
+ * the setup entry plans once and heals orphans, then each chunk of
+ * `RECONCILE_CHUNK_EVENTS` events is its own shared-queue entry
+ * covering that chunk's cancel + schedule + partial id-map
+ * write-back — the queue is released between chunks, so a save or
+ * toggle issued mid-pass lands between chunks instead of blocking
+ * behind the whole loop (R9 W11). The permission check and channel
+ * setup run before the queue entries; the OS read-back for
+ * orphan-healing runs inside the setup entry, and ids scheduled
+ * inside a chunk entry are created after that read, so they are
+ * never in the orphan set. Idempotent: a restart never duplicates,
+ * and an OS-cleared schedule is rebuilt.
  *
  * R7-W2: the events are NOT passed in — they are read from `getEvents`
- * INSIDE the queue entry, after the pre-queue awaits above. A caller
+ * INSIDE the setup entry, after the pre-queue awaits above. A caller
  * that captured the list at call time would rebuild from a stale
  * snapshot: a toggle or save landing while this function awaits
  * permission/channel would be silently wiped, outcome 'ok'. Reading
  * inside the entry means the pass always rebuilds from the latest
  * events — the plan is computed from those fresh events, inside the
  * entry too, for the same reason.
+ *
+ * R9-W11: the plan is computed once, in the setup entry — a save that
+ * lands between chunks is picked up by the NEXT pass, not this one.
+ * No per-pass cap is enforced here (T12, blocked on the cap-policy
+ * decision): a large pass still attempts every wanted schedule, but
+ * in chunks, and the outcome counts only the ids that actually
+ * landed and were recorded.
+ *
+ * The optional `injected` parameter is the test seam (same shape as
+ * `requestAlarmPermissionsDetailed` / `scheduleOneAlarm`); production
+ * callers omit it and the lazy loader runs.
  */
 export async function reconcileAlarmsInner(
   getEvents: () => ScheduleEvent[],
+  injected?: NativeModules,
 ): Promise<ScheduleOutcome> {
   let granted = false;
   let channelFailed: boolean;
@@ -1031,10 +1096,10 @@ export async function reconcileAlarmsInner(
   let pastEvents = 0;
   // R7-W2: the plan's scheduled count, hoisted with the rest — the
   // clean-pass outcome below reports it, and the plan now lives
-  // inside the queue entry (see below).
+  // inside the setup entry (see below).
   let plannedScheduled = 0;
   try {
-    const native = await getNativeModules();
+    const native = injected ?? (await getNativeModules());
     if (native.Platform.OS === 'web') {
       return summariseScheduling({ granted: false, scheduled: 0, skippedPast: 0 });
     }
@@ -1058,18 +1123,29 @@ export async function reconcileAlarmsInner(
     // R5-A7: set when the dirty-check finds nothing to do — the pass
     // returns the existing outcome without the cancel/schedule loops.
     let skippedClean = false;
-    // R5-A3: set when the catch-path write-back below returns false —
-    // then nothing is recorded and the reported count is downgraded.
+    // R5-A3: set when a chunk's catch-path write-back returns false —
+    // then only the ids recorded by earlier chunks count (see below).
     let catchMapWriteFailed = false;
     // R5-A2: a failed OS read-back aborts the pass before any cancel —
     // nothing is cancelled on unknown state — and the outcome says so.
     let readBackFailed = false;
     let osPendingCount: number | undefined;
-    // In-flight event tracking for the catch below: `event` and `ids`
-    // are const inside the loop body and out of scope in the catch, so
-    // these hoisted variables carry the partial ids at throw time.
+    // In-flight event tracking for the chunk catch below: `event` and
+    // `ids` are const inside the loop body and out of scope in the
+    // catch, so these hoisted variables carry the partial ids at
+    // throw time.
     let inFlightEventId: string | null = null;
     let inFlightIds: string[] = [];
+    // R9-W11: chunked-pass state — the setup entry fixes the plan and
+    // the stale map, the fresh map accumulates one chunk at a time,
+    // and `recordedCount` is the ids actually recorded by a
+    // successful write-back (only recorded ids are ever reported).
+    let plannedEvents: ScheduleEvent[] = [];
+    let staleMap: EventNotificationIds = {};
+    let goneKeys: string[] = [];
+    const freshMap: EventNotificationIds = {};
+    let recordedCount = 0;
+    let stopChunks = false;
     await runExclusive(async () => {
       // R7-W2: the events are read HERE, inside the entry — never
       // captured at call time — and the plan is built from them, so
@@ -1081,19 +1157,20 @@ export async function reconcileAlarmsInner(
       skippedPast = plan.skippedPast;
       pastEvents = plan.pastEvents;
       plannedScheduled = plan.scheduled;
+      plannedEvents = events;
       const read = await readIdMap();
       // R5-A5: an unreadable map is `{}` here — every OS id is then an
       // orphan the heal below cancels, and the fresh schedule rebuilds
       // all events, so no live alarm is stranded. (Permission was
       // already checked above: denied returns before the queue, so
       // healing never runs while denied — the denied outcome notes it.)
-      const staleMap = read.status === 'ok' ? read.map : {};
+      staleMap = read.status === 'ok' ? read.map : {};
       // Read the OS list FIRST, before cancelling anything: the
       // orphan-heal and the stale cancel both depend on knowing what
       // the OS actually holds.
       let osIds: string[];
       try {
-        osIds = await getOsScheduledNotificationIds();
+        osIds = await getOsScheduledNotificationIds(injected);
       } catch {
         readBackFailed = true;
         return;
@@ -1106,74 +1183,16 @@ export async function reconcileAlarmsInner(
         skippedClean = true;
         return;
       }
-      await cancelNotificationIds(native, Object.values(staleMap).flat());
-      // Heal orphans: cancel any OS id with no map record, best-effort
-      // per id. The read ran before scheduling fresh, so fresh ids are
-      // never in the read set; an id in the map is known, never an
-      // orphan, whether or not its stale cancel above already ran.
+      // Cancel the stale ids of map entries for events no longer
+      // listed, and heal orphans: cancel any OS id with no map record,
+      // best-effort per id. The read ran before scheduling fresh, so
+      // fresh ids are never in the read set; an id in the map is known,
+      // never an orphan, whether or not its stale cancel below already
+      // ran. Each chunk cancels its own events' stale ids itself.
+      const eventIds = new Set(events.map((event) => event.id));
+      goneKeys = Object.keys(staleMap).filter((key) => !eventIds.has(key));
+      await cancelNotificationIds(native, goneKeys.flatMap((key) => staleMap[key] ?? []));
       await cancelNotificationIds(native, findOrphanIds(osIds, staleMap));
-      const freshMap: EventNotificationIds = {};
-      try {
-        for (const event of events) {
-          // R5-A10 (S7): a second row with an already-seen id is a
-          // duplicate — skip it outright (never schedule it, never
-          // overwrite the first copy's entry), or the event would ring
-          // twice and the map would collapse to the second copy's ids.
-          if (Object.prototype.hasOwnProperty.call(freshMap, event.id)) {
-            continue;
-          }
-          const ids: string[] = [];
-          inFlightEventId = event.id;
-          inFlightIds = ids;
-          // R7-W15: one event's alarms schedule in parallel (each keeps
-          // its 3 s bound, T7); the loop stays sequential per event, so
-          // peak concurrency stays bounded to one event's alarms.
-          // allSettled, never Promise.all: a single rejection must not
-          // cancel the others, and the ids that did land are collected
-          // first so the catch below can record them as partial ids.
-          const results = await Promise.allSettled(
-            computeAlarmTimes(event).map(({ alarm, at }) =>
-              scheduleOneAlarm(native, event, alarm, at),
-            ),
-          );
-          for (const result of results) {
-            if (result.status === 'fulfilled') ids.push(result.value);
-          }
-          for (const result of results) {
-            if (result.status === 'rejected') throw result.reason;
-          }
-          freshMap[event.id] = ids;
-          scheduled += ids.length;
-        }
-        const mapOk = await writeIdMap(freshMap);
-        if (!mapOk) {
-          throw new Error('Failed to record scheduled notification ids');
-        }
-      } catch {
-        // A throw mid-loop leaves OS notifications with no record unless
-        // the partial map is written back now: events completed before
-        // the throw keep their ids, and the in-flight event's partial
-        // ids are included too, so a later cancel or reconcile can
-        // remove them instead of leaving orphaned alarms ringing.
-        // Best-effort, inside the same queue block — never rethrows,
-        // and never a nested runExclusive.
-        const mergedMap =
-          inFlightEventId !== null
-            ? withPartialEventIds(freshMap, inFlightEventId, inFlightIds)
-            : freshMap;
-        // Only ids the loop never counted: a throw at the final write
-        // (after the loop) already has this event's ids in `scheduled`.
-        scheduled += unrecordedPartialCount(freshMap, inFlightEventId, inFlightIds);
-        // R5-A3 (S6): check the write-back boolean — when it is false
-        // nothing was recorded, so the reported count is downgraded to
-        // 0 instead of claiming the partial ids as scheduled.
-        const catchMapOk = await writeIdMap(mergedMap);
-        if (!catchMapOk) {
-          scheduled = 0;
-          catchMapWriteFailed = true;
-        }
-        partialFailed = true;
-      }
     });
     if (readBackFailed) {
       return summariseScheduling({
@@ -1196,6 +1215,97 @@ export async function reconcileAlarmsInner(
         channelFailed: channelFailed ? true : undefined,
       });
     }
+    // One queue entry per chunk. An empty list still runs one entry,
+    // so its write-back can drop the gone keys and clear the map
+    // instead of leaving stale entries behind forever.
+    const chunks: ScheduleEvent[][] = [];
+    for (let start = 0; start < plannedEvents.length; start += RECONCILE_CHUNK_EVENTS) {
+      chunks.push(plannedEvents.slice(start, start + RECONCILE_CHUNK_EVENTS));
+    }
+    if (chunks.length === 0) chunks.push([]);
+    for (const chunk of chunks) {
+      if (stopChunks) break;
+      await runExclusive(async () => {
+        try {
+          for (const event of chunk) {
+            // R5-A10 (S7): a second row with an already-seen id is a
+            // duplicate — skip it outright (never schedule it, never
+            // overwrite the first copy's entry), or the event would ring
+            // twice and the map would collapse to the second copy's ids.
+            if (Object.prototype.hasOwnProperty.call(freshMap, event.id)) {
+              continue;
+            }
+            // This chunk's cancel: the event's stale ids go before its
+            // fresh schedule, inside the same entry.
+            await cancelNotificationIds(native, staleMap[event.id] ?? []);
+            const ids: string[] = [];
+            inFlightEventId = event.id;
+            inFlightIds = ids;
+            // R7-W15: one event's alarms schedule in parallel (each keeps
+            // its 3 s bound, T7); the loop stays sequential per event, so
+            // peak concurrency stays bounded to one event's alarms.
+            // R9-W11: the per-event calls run in groups of at most
+            // RECONCILE_BRIDGE_CONCURRENCY in flight, so a many-alarm
+            // event cannot burst the bridge either.
+            // allSettled, never Promise.all: a single rejection must not
+            // cancel the others, and the ids that did land are collected
+            // first so the catch below can record them as partial ids.
+            const times = computeAlarmTimes(event);
+            let firstRejection: unknown = null;
+            let sawRejection = false;
+            for (let i = 0; i < times.length; i += RECONCILE_BRIDGE_CONCURRENCY) {
+              const group = times.slice(i, i + RECONCILE_BRIDGE_CONCURRENCY);
+              const results = await Promise.allSettled(
+                group.map(({ alarm, at }) => scheduleOneAlarm(native, event, alarm, at)),
+              );
+              for (const result of results) {
+                if (result.status === 'fulfilled') ids.push(result.value);
+                else if (!sawRejection) {
+                  sawRejection = true;
+                  firstRejection = result.reason;
+                }
+              }
+            }
+            if (sawRejection) throw firstRejection;
+            freshMap[event.id] = ids;
+            inFlightEventId = null;
+            inFlightIds = [];
+          }
+          const mapOk = await writeChunkMap(freshMap, goneKeys);
+          if (!mapOk) {
+            throw new Error('Failed to record scheduled notification ids');
+          }
+          recordedCount = countMapIds(freshMap);
+        } catch {
+          // A throw mid-chunk leaves OS notifications with no record
+          // unless the partial map is written back now: events
+          // completed before the throw keep their ids, and the
+          // in-flight event's partial ids are included too, so a later
+          // cancel or reconcile can remove them instead of leaving
+          // orphaned alarms ringing. Best-effort, inside the same
+          // queue entry — never rethrows, and never a nested
+          // runExclusive. This preserves the old catch-path behaviour
+          // per chunk: a failed chunk stops the pass, and only the
+          // ids a write-back actually recorded are reported.
+          const mergedMap =
+            inFlightEventId !== null
+              ? withPartialEventIds(freshMap, inFlightEventId, inFlightIds)
+              : freshMap;
+          const catchMapOk = await writeChunkMap(mergedMap, goneKeys);
+          if (catchMapOk) {
+            recordedCount = countMapIds(mergedMap);
+          } else {
+            // R5-A3 (S6): the write-back failed, so this chunk's ids
+            // were never recorded — they count as 0. Ids recorded by
+            // earlier chunks keep counting: they are on disk.
+            catchMapWriteFailed = true;
+          }
+          partialFailed = true;
+          stopChunks = true;
+        }
+      });
+    }
+    scheduled = recordedCount;
     if (partialFailed) {
       return summarisePartialFailure({
         granted,
@@ -1235,8 +1345,9 @@ export async function reconcileAlarmsInner(
  */
 export async function reconcileAlarmsFresh(
   getEvents: () => ScheduleEvent[],
+  injected?: NativeModules,
 ): Promise<ScheduleOutcome> {
-  const outcome = await reconcileAlarmsInner(getEvents);
+  const outcome = await reconcileAlarmsInner(getEvents, injected);
   await recordSchedulingOutcome(outcome);
   return outcome;
 }

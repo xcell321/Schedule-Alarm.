@@ -22,6 +22,13 @@ export const FAILURE_LOG_KEY = '@schedule-alarm/failure-log/v1';
 /** A `ScheduleOutcome` with the wall-clock time it was recorded. */
 export interface PersistedOutcome extends ScheduleOutcome {
   at: string;
+  /** Wall-clock time of the last `ok` outcome (R9 W6): the only
+   * timestamp the horizon fallback reads. Failed / denied outcomes
+   * never move it — they only move `at` — so the warning can still
+   * fire exactly when scheduling is broken. Absent when no `ok`
+   * outcome has ever been recorded (or the stored record predates
+   * this field). */
+  lastSuccessfulReplanAt?: string;
 }
 
 /** Pure parse of a stored outcome: returns the record when its shape
@@ -45,13 +52,30 @@ export function parseLastOutcome(raw: string | null): PersistedOutcome | null {
   }
   if (typeof record.scheduled !== 'number' || typeof record.skippedPast !== 'number') return null;
   if (typeof record.at !== 'string' || record.at === '') return null;
-  return parsed as PersistedOutcome;
+  const result = parsed as PersistedOutcome;
+  // R9 W6: the successful-re-plan timestamp is accepted only as a
+  // non-empty string — anything else (number, empty, junk) is
+  // dropped, never trusted, and never rejects the whole record.
+  if (
+    typeof record.lastSuccessfulReplanAt === 'string' &&
+    record.lastSuccessfulReplanAt !== ''
+  ) {
+    result.lastSuccessfulReplanAt = record.lastSuccessfulReplanAt;
+  } else {
+    delete result.lastSuccessfulReplanAt;
+  }
+  return result;
 }
 
 /** Persists the last outcome with a timestamp. Never throws — false
  * when the write failed. */
 export async function saveLastOutcome(outcome: ScheduleOutcome): Promise<boolean> {
-  const record: PersistedOutcome = { ...outcome, at: new Date().toISOString() };
+  return saveOutcomeRecord({ ...outcome, at: new Date().toISOString() });
+}
+
+/** Writes one already-stamped outcome record. Never throws — false
+ * when the write failed. */
+async function saveOutcomeRecord(record: PersistedOutcome): Promise<boolean> {
   try {
     await AsyncStorage.setItem(OUTCOME_KEY, JSON.stringify(record));
     return true;
@@ -190,5 +214,22 @@ export async function recordSchedulingOutcome(outcome: ScheduleOutcome): Promise
     // Best-effort — a failed ring write never breaks the outcome save.
     await persistFailureLog();
   }
-  return saveLastOutcome(outcome);
+  // R9 W6: `at` keeps meaning "when the last outcome of any status
+  // was recorded"; only an `ok` outcome moves
+  // `lastSuccessfulReplanAt`, to the new `at`. Any other status
+  // carries the previously persisted value forward — a corrupt or
+  // missing stored record means the field is absent, never a
+  // fabricated timestamp.
+  const at = new Date().toISOString();
+  const previous = await loadLastOutcome();
+  const record: PersistedOutcome = {
+    ...outcome,
+    at,
+    ...(outcome.status === 'ok'
+      ? { lastSuccessfulReplanAt: at }
+      : previous?.lastSuccessfulReplanAt
+        ? { lastSuccessfulReplanAt: previous.lastSuccessfulReplanAt }
+        : {}),
+  };
+  return saveOutcomeRecord(record);
 }

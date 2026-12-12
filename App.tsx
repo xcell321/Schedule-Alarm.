@@ -11,6 +11,7 @@ import {
   cancelNotificationsByIds,
   reconcileAlarmsFresh,
   requestAlarmPermissions,
+  requestAlarmPermissionsDetailed,
   rescheduleEventAlarms,
   schedulingOutcomeCopy,
   type CancelOutcome,
@@ -61,8 +62,9 @@ export default function App() {
   const [saveNotice, setSaveNotice] = useState<string | null>(null);
   /** Rows dropped as corrupt by the last load (Task 13); 0 means none. */
   const [droppedCount, setDroppedCount] = useState(0);
-  /** R8 W2 (D2): true when a storage save failed or the write queue
-   * stalled — Home shows the stall banner until a fresh save succeeds. */
+  /** R9 W8: true only when the write queue actually stalled — a plain
+   * failed save shows the "Couldn't save" Alert, not the banner.
+   * Home shows the stall banner until a fresh save succeeds. */
   const [writeStalled, setWriteStalled] = useState(false);
   /** R8 W5: timestamp of the last successful re-plan, fresh from this
    * session — Home reads the horizon warning from this, not from the
@@ -81,12 +83,18 @@ export default function App() {
   };
 
   /** S40: asks for notification permission once, lazily — at the first
-   * alarm creation, never on cold start. `requestAlarmPermissions`
-   * never throws, so there is no try/catch around the call. */
+   * alarm creation, never on cold start. R9-W9: the ref is set only
+   * after a definitive answer (`granted` or `denied`); a transient
+   * read failure leaves it unset, so the next save asks again instead
+   * of reporting "denied" for a permission never asked.
+   * `requestAlarmPermissionsDetailed` never throws, so there is no
+   * try/catch around the call. */
   const ensureAlarmPermission = async () => {
     if (permissionRequestedRef.current) return;
-    permissionRequestedRef.current = true;
-    await requestAlarmPermissions();
+    const status = await requestAlarmPermissionsDetailed();
+    if (status === 'granted' || status === 'denied') {
+      permissionRequestedRef.current = true;
+    }
   };
 
   // S60: while loading, a timer offers a retry path once the spinner
@@ -240,9 +248,11 @@ export default function App() {
       // from, not wiped by, the reconcile.
       const outcome = await reconcileAlarmsFresh(() => eventsRef.current);
       setLastOutcome(outcome);
-      // R8 W5: a successful re-plan moves the horizon — a failed or
-      // empty one is not a re-plan and leaves it where it was.
-      if (outcome.status === 'ok' && outcome.scheduled > 0) setLastReconciledAt(new Date().toISOString());
+      // R9 W7 (D2): a successful FULL reconcile moves the horizon —
+      // any 'ok' outcome, even with zero scheduled (a far-future-only
+      // or all-alarms-off schedule re-plans too). A failed outcome is
+      // not a re-plan and leaves it where it was.
+      if (outcome.status === 'ok') setLastReconciledAt(new Date().toISOString());
     } catch {
       // reconcileAlarmsFresh reports failures as an outcome, never throws;
       // this only guards the spinner against an unexpected throw.
@@ -281,9 +291,11 @@ export default function App() {
             // entry from this thunk, never a snapshot at call time.
             const outcome = await reconcileAlarmsFresh(() => eventsRef.current);
             setLastOutcome(outcome);
-            // R8 W5: a successful re-plan moves the horizon — a failed
-            // or empty one is not a re-plan and leaves it where it was.
-            if (outcome.status === 'ok' && outcome.scheduled > 0) setLastReconciledAt(new Date().toISOString());
+            // R9 W7 (D2): a successful FULL reconcile moves the horizon —
+            // any 'ok' outcome, even with zero scheduled (a far-future-only
+            // or all-alarms-off schedule re-plans too). A failed outcome is
+            // not a re-plan and leaves it where it was.
+            if (outcome.status === 'ok') setLastReconciledAt(new Date().toISOString());
           } catch {
             // reconcileAlarmsFresh reports failures as an outcome, never throws;
             // this only guards against an unexpected throw.
@@ -304,9 +316,9 @@ export default function App() {
    * alerts, S65); the banner still updates. */
   const reportSchedulingOutcome = (outcome: ScheduleOutcome, opts?: { silent?: boolean }) => {
     setLastOutcome(outcome);
-    // R8 W5: only a successful re-plan moves the horizon — a failed
-    // or denied outcome is not a re-plan.
-    if (outcome.status === 'ok' && outcome.scheduled > 0) setLastReconciledAt(new Date().toISOString());
+    // R9 W7 (D2): a single-event reschedule never moves the horizon —
+    // only a successful FULL reconcile does — so a toggle/save cannot
+    // clear a warning the other events' alarms still deserve.
     if (opts?.silent) return;
     const copy = schedulingOutcomeCopy(outcome);
     if (copy) Alert.alert(copy.title, copy.message);
@@ -351,8 +363,8 @@ export default function App() {
       const toSave = recordOnly ? withAllAlarmsDisabled(event) : event;
       const saved = await addEvent(toSave);
       if (!saved) {
-        // R8 W2 (D2): a failed save raises the stall banner.
-        setWriteStalled(true);
+        // R9 W8: the stall banner raises only when the write queue actually stalled —
+        if (isWriteQueueStalled()) setWriteStalled(true);
         Alert.alert("Couldn't save", "Couldn't save — try again.");
         return;
       }
@@ -441,8 +453,8 @@ export default function App() {
       }
       const saved = await updateEvent(toSave.id, toSave);
       if (!saved) {
-        // R8 W2 (D2): a failed save raises the stall banner.
-        setWriteStalled(true);
+        // R9 W8: the stall banner raises only when the write queue actually stalled —
+        if (isWriteQueueStalled()) setWriteStalled(true);
         Alert.alert("Couldn't save", "Couldn't save — try again.");
         return;
       }
@@ -553,8 +565,8 @@ export default function App() {
         const target = nextToggleState(latest, alarm.id, next).event;
         const saved = await updateEvent(target.id, target);
         if (!saved) {
-          // R8 W2 (D2): a failed save raises the stall banner.
-          setWriteStalled(true);
+          // R9 W8: the stall banner raises only when the write queue actually stalled —
+          if (isWriteQueueStalled()) setWriteStalled(true);
           setEventsLatest((prev) =>
             prev.map((e) => (e.id === event.id ? rollbackToggle(e, alarm.id, alarm.enabled) : e)),
           );
@@ -624,8 +636,8 @@ export default function App() {
         const target = nextRepeatState(latest, next, preserved).event;
         const saved = await updateEvent(target.id, target);
         if (!saved) {
-          // R8 W2 (D2): a failed save raises the stall banner.
-          setWriteStalled(true);
+          // R9 W8: the stall banner raises only when the write queue actually stalled —
+          if (isWriteQueueStalled()) setWriteStalled(true);
           setEventsLatest((prev) =>
             prev.map((e) =>
               e.id === event.id ? { ...e, repeatWeekdays: event.repeatWeekdays } : e,

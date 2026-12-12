@@ -598,3 +598,39 @@ test('R8 W7: tab switches run the screen transition', () => {
   const homeSrc = read('src/screens/HomeScreen.tsx');
   assert.match(homeSrc, /<ScreenTransition screenKey=\{tab\}>/, 'tab switches run the screen transition');
 });
+
+// --- R9 W7: a single-event success never moves the horizon ---
+
+test('R9 W7: reportSchedulingOutcome never moves the horizon — a single-event reschedule is not a full re-plan', () => {
+  const appSrc = read('App.tsx');
+  const start = appSrc.indexOf('const reportSchedulingOutcome');
+  assert.ok(start >= 0, 'reportSchedulingOutcome exists');
+  const end = appSrc.indexOf('const reschedule =', start);
+  assert.ok(end > start, 'reportSchedulingOutcome body ends before reschedule');
+  const body = appSrc.slice(start, end);
+  assert.doesNotMatch(
+    body,
+    /setLastReconciledAt/,
+    'a single-event toggle/save must not clear a warning the other events still deserve',
+  );
+  assert.match(body, /setLastOutcome\(outcome\)/, 'the outcome is still recorded');
+});
+
+// --- R9 W8: the stall banner raises only on a real stall ---
+
+test('R9 W8: the stall banner raises only when the write queue actually stalled', () => {
+  const appSrc = read('App.tsx');
+  // Every setWriteStalled(true) must be gated on isWriteQueueStalled():
+  // the four !saved branches (save-new, update, toggle-alarm,
+  // toggle-repeat) plus the already-gated foreground check.
+  const gated = appSrc.match(/if \(isWriteQueueStalled\(\)\) setWriteStalled\(true\);/g) ?? [];
+  assert.equal(gated.length, 5, 'all five stall-raise sites are gated on a real stall');
+  for (const line of appSrc.split('\n')) {
+    if (line.includes('setWriteStalled(true)')) {
+      assert.ok(
+        line.includes('if (isWriteQueueStalled())'),
+        `no bare setWriteStalled(true) may remain: ${line.trim()}`,
+      );
+    }
+  }
+});

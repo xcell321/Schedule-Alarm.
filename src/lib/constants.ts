@@ -13,3 +13,12 @@ export const HORIZON_WARNING_DAYS = 3;
 export const MAX_PARSE_CHARS = 10000;
 /** Maximum lines of pasted text the schedule parser reads. */
 export const MAX_PARSE_LINES = 200;
+/** Events per reconcile chunk (R9 W11): one chunk holds the shared
+ * write queue only briefly at student scale, so a save issued
+ * mid-pass lands between chunks instead of blocking behind the
+ * whole loop. */
+export const RECONCILE_CHUNK_EVENTS = 25;
+/** Maximum in-flight notification-bridge calls per reconcile chunk
+ * (R9 W11): inside the audit's suggested 8–16 range — the per-event
+ * schedule calls run in groups of this size, never all at once. */
+export const RECONCILE_BRIDGE_CONCURRENCY = 8;
