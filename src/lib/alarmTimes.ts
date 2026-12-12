@@ -18,6 +18,14 @@ export { alarmLabel } from './types';
 /** Default expansion window, in days from `now`. */
 const DEFAULT_HORIZON_DAYS = 28;
 
+/**
+ * Forward scan for the next ring time of a repeating event, in days.
+ * A repeat weekday recurs within 7 days, but when the occurrence on
+ * the 7th day already passed its ring time, the same weekday recurs
+ * at day 7 — so the scan covers one weekly cycle plus one day.
+ */
+const REPEAT_SCAN_DAYS = 8;
+
 function eventStart(event: ScheduleEvent): Date {
   const [year, month, day] = event.date.split('-').map(Number);
   const [hour, minute] = event.startTime.split(':').map(Number);
@@ -98,27 +106,78 @@ export function computeAlarmTimes(
 }
 
 /**
- * True exactly when the event has at least one enabled alarm AND
- * nothing will ring inside the horizon — i.e. every enabled alarm's
- * time is already past. A repeating event whose date is past but whose
- * next occurrence is in the future is NOT past, and an event with all
- * alarms disabled is NOT past (it is off, not late).
+ * The first ring time after `now` for any enabled alarm, with no
+ * horizon cap. A non-repeating event has only its single occurrence
+ * (start minus each enabled offset); a repeating event is scanned
+ * forward from `max(event.date, today)` for at most one weekly cycle
+ * plus one day (see `REPEAT_SCAN_DAYS`). Returns null when no enabled
+ * alarm has a ring time after `now`.
+ */
+function firstFutureRingTime(
+  event: ScheduleEvent,
+  now: Date,
+): { alarm: AlarmSetting; at: Date } | null {
+  const enabled = event.alarms.filter((alarm) => alarm.enabled);
+  if (enabled.length === 0) return null;
+  const ringTimes: { alarm: AlarmSetting; at: Date }[] = [];
+  const pushForStart = (start: Date): void => {
+    for (const alarm of enabled) {
+      const at = new Date(start.getTime() - alarm.offsetMinutes * MS_PER_MINUTE);
+      if (at.getTime() > now.getTime()) ringTimes.push({ alarm, at });
+    }
+  };
+  if (event.repeatWeekdays.length === 0) {
+    pushForStart(eventStart(event));
+  } else {
+    const todayIso = toLocalIsoDate(now);
+    const firstIso = event.date > todayIso ? event.date : todayIso;
+    for (let i = 0; i < REPEAT_SCAN_DAYS; i++) {
+      const iso = addDaysIso(firstIso, i);
+      if (event.repeatWeekdays.includes(weekdayOf(iso))) {
+        pushForStart(occurrenceStart(event, iso));
+      }
+    }
+  }
+  if (ringTimes.length === 0) return null;
+  ringTimes.sort((a, b) => a.at.getTime() - b.at.getTime());
+  return ringTimes[0];
+}
+
+/**
+ * True when some enabled alarm has a ring time after `now` — i.e. the
+ * event will ring again. A non-repeating event is checked on its single
+ * occurrence; a repeating event is scanned forward at most one weekly
+ * cycle plus one day. False when no alarm is enabled.
+ */
+export function hasFutureOccurrence(event: ScheduleEvent, now: Date = new Date()): boolean {
+  return firstFutureRingTime(event, now) !== null;
+}
+
+/**
+ * True exactly when the event has at least one enabled alarm AND no
+ * future ring time ever — i.e. every enabled alarm's time already
+ * passed and none will recur. "Past" means no future ring time ever,
+ * not merely none inside the 28-day horizon: a far-future repeating
+ * event is NOT past, and an event with all alarms disabled is NOT
+ * past (it is off, not late).
  */
 export function isPastEvent(event: ScheduleEvent, now: Date = new Date()): boolean {
   const hasEnabledAlarm = event.alarms.some((alarm) => alarm.enabled);
-  return hasEnabledAlarm && computeAlarmTimes(event, now).length === 0;
+  return hasEnabledAlarm && !hasFutureOccurrence(event, now);
 }
 
 /**
  * The first future ring time for an event, or null when nothing will
  * ring (S43/D4): callers that only need the next alarm must not
- * expand the full 28-day window to read `[0]`.
+ * expand the full 28-day window to read `[0]` — this scans forward
+ * at most one weekly cycle plus one day instead, with no horizon cap,
+ * so a far-future repeating event reports its true next ring time.
  */
 export function firstFutureAlarmTime(
   event: ScheduleEvent,
   now: Date = new Date(),
 ): { alarm: AlarmSetting; at: Date } | null {
-  return computeAlarmTimes(event, now)[0] ?? null;
+  return firstFutureRingTime(event, now);
 }
 
 /**
@@ -198,5 +257,5 @@ export function isEventStartFuture(event: ScheduleEvent, now: Date = new Date())
  * currently-disabled alarm is judged on its ring time, not its state.
  */
 export function isAlarmTimePast(event: ScheduleEvent, alarm: AlarmSetting, now: Date = new Date()): boolean {
-  return computeAlarmTimes({ ...event, alarms: [{ ...alarm, enabled: true }] }, now).length === 0;
+  return !hasFutureOccurrence({ ...event, alarms: [{ ...alarm, enabled: true }] }, now);
 }

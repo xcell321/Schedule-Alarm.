@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { NOTIFICATION_IDS_KEY, cancelEventAlarms, createCachedLoader, findOrphanIds, getOsScheduledNotificationIds, getSnoozeId, parseIdMap, planOneEvent, planReconciliation, readIdMap, reconcileAlarms, reconcileAlarmsFresh, reconcileIsDirty, recordSnoozeId, reportedPartialCount, rescheduleEventAlarms, sanitizeIdMap, scheduleSnooze, schedulingOutcomeCopy, shouldCancelAllOnUnreadableMap, summarisePartialFailure, summariseScheduling, unrecordedPartialCount, withPartialEventIds } from '../notifications';
+import { BRIDGE_TIMEOUT_MS, NOTIFICATION_IDS_KEY, cancelEventAlarms, createCachedLoader, findOrphanIds, getOsScheduledNotificationIds, getSnoozeId, parseIdMap, planOneEvent, planReconciliation, readIdMap, reconcileAlarms, reconcileAlarmsFresh, reconcileIsDirty, recordSnoozeId, reportedPartialCount, requestAlarmPermissions, rescheduleEventAlarms, sanitizeIdMap, scheduleOneAlarm, scheduleSnooze, schedulingOutcomeCopy, shouldCancelAllOnUnreadableMap, summarisePartialFailure, summariseScheduling, unrecordedPartialCount, withPartialEventIds } from '../notifications';
 import { computeAlarmTimes, isPastEvent } from '../alarmTimes';
 import { runExclusive } from '../storage';
 import { addDaysIso, toLocalIsoDate } from '../dates';
@@ -240,6 +240,19 @@ test('R6-W2: wholly-past event with all alarms disabled is not past', () => {
   const event = whollyPastTodayEvent(now);
   event.alarms = event.alarms.map((alarm) => ({ ...alarm, enabled: false }));
   assert.equal(planOneEvent(event, now).pastEvent, false);
+});
+
+// R8 W6: a far-future recurring event is not past in the reconcile
+// plan — it wants nothing inside the 28-day window, schedules nothing
+// yet, but is NOT a past event. Same MWF fixture as the alarmTimes
+// repro (base Fri Dec 11 2026 09:30, start 40 days out).
+test('far-future recurring is not a past event in the reconcile plan (R8 W6)', () => {
+  const now = new Date(2026, 11, 11, 9, 30);
+  const event = makeEvent({
+    date: addDaysIso(toLocalIsoDate(now), 40),
+    repeatWeekdays: [1, 3, 5],
+  });
+  assert.deepEqual(planOneEvent(event, now), { wanted: 0, scheduled: 0, pastEvent: false });
 });
 
 // B1/B2 (pure reconcile-plan): a repeating event expands into the whole
@@ -1013,4 +1026,159 @@ test('reconcileAlarms delegates to the fresh entry with unchanged behaviour', as
   assert.equal(outcome.skippedPast, 0);
   const fn = extractFunctionBody(notificationsSource, 'export async function reconcileAlarms(');
   assert.match(fn, /return reconcileAlarmsFresh\(\(\) => events\);/);
+});
+
+// ---------------------------------------------------------------------------
+// R8-W3 (T3)
+// ---------------------------------------------------------------------------
+
+// R8-W3: requestAlarmPermissions bounds ONLY the silent permission read
+// with BRIDGE_TIMEOUT_MS — the system dialog (requestPermissionsAsync)
+// must never be cut off, however slowly the user answers. The fake
+// native is injected through the optional parameter (same seam shape as
+// checkPermission(native)); the real bridge is never mocked.
+type FakePermissionsNative = Parameters<typeof requestAlarmPermissions>[0];
+
+function fakePermissionsNative(overrides: {
+  getPermissionsAsync: () => Promise<{ status: string }>;
+  requestPermissionsAsync?: () => Promise<{ status: string }>;
+}): FakePermissionsNative {
+  return {
+    Platform: { OS: 'android' },
+    Notifications: {
+      getPermissionsAsync: overrides.getPermissionsAsync,
+      requestPermissionsAsync:
+        overrides.requestPermissionsAsync ?? (async () => ({ status: 'denied' })),
+    },
+  } as unknown as FakePermissionsNative;
+}
+
+test('requestAlarmPermissions times out a hung permission read (R8 W3)', async () => {
+  const native = fakePermissionsNative({
+    getPermissionsAsync: () => new Promise<{ status: string }>(() => {}),
+  });
+  const start = Date.now();
+  const result = await requestAlarmPermissions(native);
+  const elapsed = Date.now() - start;
+  assert.equal(result, false);
+  // The timeout, not the hang, ends the call: it resolves around
+  // BRIDGE_TIMEOUT_MS — bounded above with margin, and bounded below so
+  // an instant false (e.g. a failed module load) cannot pass as a
+  // timeout. No exact ms value is asserted.
+  assert.ok(
+    elapsed < BRIDGE_TIMEOUT_MS + 1000,
+    `resolved in ${elapsed}ms, expected under ${BRIDGE_TIMEOUT_MS + 1000}ms`,
+  );
+  assert.ok(
+    elapsed >= BRIDGE_TIMEOUT_MS - 250,
+    `resolved in ${elapsed}ms, expected to wait out the timeout`,
+  );
+});
+
+test('requestAlarmPermissions still awaits the system dialog (R8 W3)', async () => {
+  const dialogDelayMs = BRIDGE_TIMEOUT_MS + 500;
+  const native = fakePermissionsNative({
+    getPermissionsAsync: async () => ({ status: 'undetermined' }),
+    requestPermissionsAsync: async () => {
+      await new Promise((resolve) => setTimeout(resolve, dialogDelayMs));
+      return { status: 'granted' };
+    },
+  });
+  const start = Date.now();
+  const result = await requestAlarmPermissions(native);
+  const elapsed = Date.now() - start;
+  assert.equal(result, true);
+  // The dialog answered after the timeout bound — the result is still
+  // granted, so the timeout never cut the dialog path off.
+  assert.ok(elapsed >= dialogDelayMs, `resolved in ${elapsed}ms, before the dialog answered`);
+});
+
+// ---------------------------------------------------------------------------
+// R8-W4 (T4)
+// ---------------------------------------------------------------------------
+
+// R8-W4: withTimeout bounds the WAIT, not the native call — a schedule
+// that lands after the timeout already won still returns an id, and
+// that id would ring unrecorded. The fix cancels a late-landed id the
+// moment its native call resolves. The fake native is injected through
+// scheduleOneAlarm's parameter (same seam shape as checkPermission /
+// requestAlarmPermissions); the real bridge is never mocked.
+type FakeScheduleNative = Parameters<typeof scheduleOneAlarm>[0];
+
+function fakeScheduleNative(overrides: {
+  scheduleNotificationAsync: () => Promise<string>;
+  cancelled: string[];
+}): FakeScheduleNative {
+  return {
+    Platform: { OS: 'android' },
+    Notifications: {
+      SchedulableTriggerInputTypes: { DATE: 'DATE' },
+      scheduleNotificationAsync: overrides.scheduleNotificationAsync,
+      cancelScheduledNotificationAsync: async (id: string) => {
+        overrides.cancelled.push(id);
+      },
+    },
+  } as unknown as FakeScheduleNative;
+}
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+test('a late-landing schedule is cancelled, not left ringing (R8 W4)', async () => {
+  const cancelled: string[] = [];
+  let resolveLate: (id: string) => void = () => {};
+  const latePromise = new Promise<string>((resolve) => {
+    resolveLate = resolve;
+  });
+  const native = fakeScheduleNative({
+    cancelled,
+    scheduleNotificationAsync: () => {
+      // Lands after the timeout already won.
+      setTimeout(() => resolveLate('late-1'), BRIDGE_TIMEOUT_MS + 200);
+      return latePromise;
+    },
+  });
+  // The timed-out caller still gets the timeout rejection.
+  await assert.rejects(
+    scheduleOneAlarm(native, makeEvent(), newAlarm(120), new Date(Date.now() + 3600_000)),
+    /Timed out after/,
+  );
+  // Once the late native call settles, its id is cancelled, not left
+  // ringing. A short settle wait lets the best-effort cancel land.
+  await latePromise;
+  await sleep(50);
+  assert.deepEqual(cancelled, ['late-1']);
+});
+
+test('a re-toggle after a timed-out schedule rings exactly once (R8 W4)', async () => {
+  const cancelled: string[] = [];
+  let resolveLate: (id: string) => void = () => {};
+  const latePromise = new Promise<string>((resolve) => {
+    resolveLate = resolve;
+  });
+  let calls = 0;
+  const native = fakeScheduleNative({
+    cancelled,
+    scheduleNotificationAsync: () => {
+      calls += 1;
+      if (calls === 1) {
+        // First attempt: lands after the timeout already won.
+        setTimeout(() => resolveLate('late-1'), BRIDGE_TIMEOUT_MS + 200);
+        return latePromise;
+      }
+      // Re-toggle: a fresh id, landing fast.
+      return Promise.resolve('fresh-2');
+    },
+  });
+  const at = new Date(Date.now() + 3600_000);
+  await assert.rejects(
+    scheduleOneAlarm(native, makeEvent(), newAlarm(120), at),
+    /Timed out after/,
+  );
+  const secondId = await scheduleOneAlarm(native, makeEvent(), newAlarm(120), at);
+  assert.equal(secondId, 'fresh-2');
+  await latePromise;
+  await sleep(50);
+  // The late first id was cancelled; the fresh second id was never
+  // cancelled, so exactly one ring survives.
+  assert.deepEqual(cancelled, ['late-1']);
 });

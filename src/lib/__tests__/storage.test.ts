@@ -1,5 +1,6 @@
 import { beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import {
   addEvent,
@@ -11,10 +12,11 @@ import {
   parseStoredEvents,
   prunePastOneOffEvents,
   runExclusive,
+  saveEvents,
   updateEvent,
   WRITE_QUEUE_TIMEOUT_MS,
 } from '../storage';
-import { clearFailureLog, getFailureLog } from '../outcomeLog';
+import { clearFailureLog, FAILURE_LOG_KEY, getFailureLog, loadPersistedFailureLog } from '../outcomeLog';
 import { addDaysIso, toLocalIsoDate } from '../dates';
 import type { ScheduleEvent } from '../types';
 
@@ -466,6 +468,203 @@ test('updateEvent can still update a wholly-past event (title-only edit path)', 
   assert.equal(stored.events.length, 0); // still pruned from the display list
 });
 
+/** Polls `check()` until it returns true (or fails after `timeoutMs`):
+ * a repair settles asynchronously after a hung step is released, so
+ * the test must wait for the repair write instead of reading the store
+ * synchronously — a synchronous read can observe the store before the
+ * stale landing even happens (the hung `setItem` resumes on a
+ * microtask, which runs after the awaiting test continuation). */
+async function waitFor(check: () => boolean, timeoutMs = 2000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!check()) {
+    if (Date.now() > deadline) {
+      assert.fail('timed out waiting for the expected store state');
+    }
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+// R8 W1 (D1): the R7 W3 test pinned liveness only — the late landing
+// could still overwrite the store with the older list. The fix
+// detects the stale landing the moment it settles and re-writes the
+// newest intended state, so the final store contents must equal the
+// newest list (event D present).
+test('a late-landing hung write is repaired — final store contents equal the newest list (R8 W1)', async (t) => {
+  clearFailureLog();
+  const listA = [relativeEvent('a', 2), relativeEvent('b', 2), relativeEvent('c', 2)];
+  const listB = [...listA, relativeEvent('d', 2)];
+  // Only the first setItem hangs (until released, past the watchdog);
+  // later ones are immediate — this models a hung bridge that
+  // eventually lands.
+  const store = new Map<string, string>();
+  store.set(EVENTS_KEY, JSON.stringify([]));
+  const origGetItem = AsyncStorage.getItem;
+  const origSetItem = AsyncStorage.setItem;
+  let releaseFirst!: () => void;
+  const firstHung = new Promise<void>((resolve) => {
+    releaseFirst = resolve;
+  });
+  let setItemCalls = 0;
+  AsyncStorage.getItem = async (key: string) => store.get(key) ?? null;
+  AsyncStorage.setItem = async (key: string, value: string) => {
+    // Only events writes are counted / hung: the watchdog's ring write
+    // (R8 W2, a different key) passes through immediately and must not
+    // shift the repair counts below.
+    if (key === EVENTS_KEY) {
+      setItemCalls += 1;
+      if (setItemCalls === 1) {
+        await firstHung;
+      }
+    }
+    store.set(key, value);
+  };
+  t.after(() => {
+    AsyncStorage.getItem = origGetItem;
+    AsyncStorage.setItem = origSetItem;
+  });
+
+  // Step A hangs in setItem; the watchdog rejects its caller at ~5 s.
+  const first = saveEvents(listA);
+  await assert.rejects(first, /timed out/i);
+  assert.equal(isWriteQueueStalled(), true);
+  // Step B lands promptly with the newest list (event D present).
+  assert.equal(await saveEvents(listB), true);
+  assert.equal(store.get(EVENTS_KEY), JSON.stringify(listB));
+  // Release the hung step: it lands with the older list, transiently
+  // overwriting disk — then the repair re-writes the newest list.
+  // Wait on the repair's `setItem` call (A, B, repair = 3): the
+  // repair's write runs synchronously inside its `setItem` invocation,
+  // so once the third call is observed the store already holds the
+  // newest list.
+  releaseFirst();
+  await waitFor(() => setItemCalls === 3);
+  assert.equal(store.get(EVENTS_KEY), JSON.stringify(listB));
+  // A, B, plus exactly one repair write.
+  assert.equal(setItemCalls, 3);
+});
+
+// R8 W1 (D1, Review Focus 1): a second stale landing must re-trigger
+// repair instead of silently winning — the repair write is itself
+// generation-stamped, so each stale landing issues its own repair.
+test('a second stale landing re-triggers repair (R8 W1)', async (t) => {
+  clearFailureLog();
+  const listA1 = [relativeEvent('a', 2), relativeEvent('b', 2)];
+  const listA2 = [...listA1, relativeEvent('c', 2)];
+  const listB = [...listA2, relativeEvent('d', 2)];
+  // The first two setItems hang (until released, each past its own
+  // watchdog); later ones are immediate.
+  const store = new Map<string, string>();
+  store.set(EVENTS_KEY, JSON.stringify([]));
+  const origGetItem = AsyncStorage.getItem;
+  const origSetItem = AsyncStorage.setItem;
+  let releaseFirst!: () => void;
+  let releaseSecond!: () => void;
+  const firstHung = new Promise<void>((resolve) => {
+    releaseFirst = resolve;
+  });
+  const secondHung = new Promise<void>((resolve) => {
+    releaseSecond = resolve;
+  });
+  let setItemCalls = 0;
+  AsyncStorage.getItem = async (key: string) => store.get(key) ?? null;
+  AsyncStorage.setItem = async (key: string, value: string) => {
+    // Only events writes are counted / hung: the watchdog's ring writes
+    // (R8 W2, a different key) pass through immediately and must not
+    // shift the repair counts below.
+    if (key === EVENTS_KEY) {
+      setItemCalls += 1;
+      if (setItemCalls === 1) {
+        await firstHung;
+      } else if (setItemCalls === 2) {
+        await secondHung;
+      }
+    }
+    store.set(key, value);
+  };
+  t.after(() => {
+    AsyncStorage.getItem = origGetItem;
+    AsyncStorage.setItem = origSetItem;
+  });
+
+  // Step A1 hangs; the watchdog rejects it at ~5 s.
+  const first = saveEvents(listA1);
+  await assert.rejects(first, /timed out/i);
+  assert.equal(isWriteQueueStalled(), true);
+  // Step A2 hangs on the fresh chain; the watchdog rejects it at ~5 s.
+  const second = saveEvents(listA2);
+  await assert.rejects(second, /timed out/i);
+  assert.equal(isWriteQueueStalled(), true);
+  // Step B lands with the newest list (event D present).
+  assert.equal(await saveEvents(listB), true);
+  assert.equal(store.get(EVENTS_KEY), JSON.stringify(listB));
+  // Release the first hung step: it lands stale, the repair rewrites
+  // the newest list. Wait on the repair's `setItem` call (A1, A2, B,
+  // repair = 4) before asserting.
+  releaseFirst();
+  await waitFor(() => setItemCalls === 4);
+  assert.equal(store.get(EVENTS_KEY), JSON.stringify(listB));
+  // Release the second hung step: it lands stale AFTER the first
+  // repair — the repair must re-trigger, not let A2 win. Wait on the
+  // second repair's `setItem` call (5 total) before asserting.
+  releaseSecond();
+  await waitFor(() => setItemCalls === 5);
+  assert.equal(store.get(EVENTS_KEY), JSON.stringify(listB));
+  // A1, A2, B, plus exactly one repair per stale landing.
+  assert.equal(setItemCalls, 5);
+});
+
+// R8 W1 (D1): the false D3 guarantee must not survive anywhere in
+// storage.ts — a late landing is detected and repaired, never ignored.
+test('no false "ignored, never applied" guarantee remains in storage.ts (R8 W1)', () => {
+  const storageSrc = readFileSync(new URL('../storage.ts', import.meta.url), 'utf8');
+  assert.doesNotMatch(storageSrc, /ignored, never applied/, 'no false D3 guarantee remains');
+});
+
+// R8 W2 (D2): the stall must survive a restart — the watchdog persists
+// it to the failure ring, so Home "Alarm history" shows it after the
+// app is relaunched (the R7 plan promised this; it never landed).
+test('a watchdog stall is persisted to the failure ring (R8 W2)', async (t) => {
+  clearFailureLog();
+  const store = new Map<string, string>();
+  store.set(EVENTS_KEY, JSON.stringify([]));
+  const origGetItem = AsyncStorage.getItem;
+  const origSetItem = AsyncStorage.setItem;
+  let releaseFirst!: () => void;
+  const firstHung = new Promise<void>((resolve) => {
+    releaseFirst = resolve;
+  });
+  let eventsSetCalls = 0;
+  AsyncStorage.getItem = async (key: string) => store.get(key) ?? null;
+  AsyncStorage.setItem = async (key: string, value: string) => {
+    // Only the events write hangs — the ring write the watchdog issues
+    // must land promptly, or the stall could never be persisted.
+    if (key === EVENTS_KEY) {
+      eventsSetCalls += 1;
+      if (eventsSetCalls === 1) {
+        await firstHung;
+      }
+    }
+    store.set(key, value);
+  };
+  t.after(() => {
+    AsyncStorage.getItem = origGetItem;
+    AsyncStorage.setItem = origSetItem;
+    releaseFirst();
+  });
+
+  // Drive a hung step past the watchdog (~5 s).
+  const first = saveEvents([relativeEvent('a', 2)]);
+  await assert.rejects(first, /timed out/i);
+  assert.equal(isWriteQueueStalled(), true);
+  // The stall record survived in the persisted ring, not just memory.
+  await waitFor(() => store.has(FAILURE_LOG_KEY));
+  const persisted = await loadPersistedFailureLog();
+  assert.ok(
+    persisted.some((record) => /stalled/i.test(record.reason)),
+    'the stall was persisted to the failure ring',
+  );
+});
+
 // R7 W3 (D3, supersedes R6 W3): the R6 order-over-liveness trade-off
 // is explicitly reversed for a step that never settles in time. The
 // watchdog rejects the first caller at ~5 s and marks the queue
@@ -473,9 +672,11 @@ test('updateEvent can still update a wholly-past event (title-only edit path)', 
 // resets to a fresh chain and resolves promptly. The slow step's
 // physical write was already issued to AsyncStorage before the
 // watchdog fired, so the queue cannot recall it: this test pins the
-// liveness (second write resolves fast, stall recorded) and does NOT
-// assert the final store contents, which the late landing may still
-// overwrite. A step that never settles has no order left to protect.
+// liveness (second write resolves fast, stall recorded) only — the
+// final store contents are asserted by the R8 W1 repair test above,
+// which proves the late landing is detected on settle and the newest
+// list is re-written. A step that never settles has no order left to
+// protect.
 test('a slow write past the watchdog is dropped — the next write starts fresh (R7 W3)', async (t) => {
   clearFailureLog();
   const started = Date.now();
