@@ -55,6 +55,12 @@ export default function App() {
   /** Which load failure the error screen explains (S56): corrupt data
    * vs a transient read failure. Null when there is no load error. */
   const [loadStatus, setLoadStatus] = useState<'corrupt' | 'error' | null>(null);
+  /** Underlying error detail for the load-error screen
+   * (fix/async-storage-sdk58): the message of the error that failed
+   * the load/seed, so a phone failure is diagnosable from the screen
+   * instead of a bare generic message. Null when there is no load
+   * error, or when the failure carried no error object. */
+  const [loadErrorDetail, setLoadErrorDetail] = useState<string | null>(null);
   const [lastOutcome, setLastOutcome] = useState<LastOutcome>(null);
   /** True once the loading spinner has run past its timeout (S60). */
   const [loadTimedOut, setLoadTimedOut] = useState(false);
@@ -192,6 +198,7 @@ export default function App() {
     setLoading(true);
     setLoadError(false);
     setLoadStatus(null);
+    setLoadErrorDetail(null);
     setLoadTimedOut(false);
     loadErrorRef.current = false;
     // R5-E2 (S10): restore the last scheduling outcome first, so a
@@ -231,8 +238,15 @@ export default function App() {
       } else {
         loaded = result.events;
       }
-    } catch {
+    } catch (err) {
       // A failed load must never seed over the user's data (B5).
+      // fix/async-storage-sdk58: keep the underlying error — the
+      // generic message alone cannot tell a null native module from
+      // a slow disk, so the detail is shown on the error screen and
+      // logged for the Metro log.
+      const detail = err instanceof Error ? err.message : String(err);
+      setLoadErrorDetail(detail);
+      console.error('[ScheduleAlarm] bootstrap load failed:', err);
       setLoadError(true);
       setLoadStatus('error');
       loadErrorRef.current = true;
@@ -746,6 +760,14 @@ export default function App() {
           <Text style={{ fontSize: 14, color: colors.muted, textAlign: 'center', marginTop: 8 }}>
             {loadErrorCopy(loadStatus ?? 'error').message}
           </Text>
+          {/* fix/async-storage-sdk58: the underlying error, when the
+           * failure carried one — small muted detail under the generic
+           * message, so a phone failure names its cause. */}
+          {loadErrorDetail !== null && (
+            <Text style={{ fontSize: 13, color: colors.muted, textAlign: 'center', marginTop: 8 }}>
+              {loadErrorDetail}
+            </Text>
+          )}
           <Pressable
             onPress={() => void bootstrap()}
             style={{
