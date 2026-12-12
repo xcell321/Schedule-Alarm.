@@ -118,7 +118,11 @@ export function shouldRollbackToggle(outcome: ScheduleOutcome, next: boolean): b
  * so it never cancels here.
  */
 export function shouldCancelPartialIds(outcome: ScheduleOutcome, next: boolean): boolean {
-  return next === true && outcome.status === 'failed' && outcome.scheduled > 0;
+  return (
+    next === true &&
+    outcome.status === 'failed' &&
+    (outcome.scheduled > 0 || (outcome.unrecordedIds?.length ?? 0) > 0)
+  );
 }
 
 /**

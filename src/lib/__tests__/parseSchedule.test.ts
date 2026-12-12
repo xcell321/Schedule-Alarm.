@@ -358,3 +358,82 @@ test('B9: coverage matrix pins every B1–B7 bug class', () => {
     if (c.date !== undefined) assert.equal(events[0].date, c.date, c.input);
   }
 });
+
+// --- R7 W11: letter-code false positives (T3) ---
+
+test('parseSchedule ignores MUSH as repeat days', () => {
+  const events = parseScheduleText('MUSH 8:00 AM', new Date());
+  assert.equal(events.length, 1);
+  assert.deepEqual(events[0].repeatWeekdays, []);
+  assert.equal(events[0].title, 'MUSH');
+});
+
+test('parseSchedule skips a course code and finds the real MWF', () => {
+  const events = parseScheduleText('MUS 101 MWF 8:00 AM', new Date());
+  assert.equal(events.length, 1);
+  assert.deepEqual(events[0].repeatWeekdays, [1, 3, 5]);
+  assert.ok(events[0].title.includes('MUS 101'));
+});
+
+test('parseSchedule ignores HUM 101', () => {
+  const events = parseScheduleText('HUM 101 9:00 AM', new Date());
+  assert.equal(events.length, 1);
+  assert.deepEqual(events[0].repeatWeekdays, []);
+  assert.equal(events[0].title, 'HUM 101');
+});
+
+test('R7 W11: "MWF 8:00 AM" still parses as Mon/Wed/Fri', () => {
+  const events = parseScheduleText('MWF 8:00 AM', new Date());
+  assert.deepEqual(events[0].repeatWeekdays, [1, 3, 5]);
+});
+
+test('R7 W11: "TTh 9:00 AM" still parses as Tue/Thu', () => {
+  const events = parseScheduleText('TTh 9:00 AM', new Date());
+  assert.deepEqual(events[0].repeatWeekdays, [2, 4]);
+});
+
+// --- R7 W10: draft saved shape (T5) ---
+// The Upload draft card builds its draft verbatim from the parsed event
+// (readText: location `p.location ?? ''`, repeat `p.repeatWeekdays ?? []`)
+// and saveDraft persists exactly those fields — so this pins that the
+// parsed draft carries location and repeat days through to the save.
+
+test('R7 W10: parsed draft carries location and repeat days to the draft', () => {
+  const events = parseScheduleText('MUS 101 MWF 8:00 AM Room 204', new Date());
+  assert.equal(events.length, 1);
+  assert.equal(events[0].location, 'Room 204');
+  assert.deepEqual(events[0].repeatWeekdays, [1, 3, 5]);
+});
+
+test('R7 W10: parsed draft with no location or repeat keeps the empty shape', () => {
+  const events = parseScheduleText('Math review 8am', new Date());
+  assert.equal(events.length, 1);
+  assert.equal(events[0].location, '');
+  assert.deepEqual(events[0].repeatWeekdays, []);
+});
+
+// --- R7 W12: range "11:00 - 1:00 PM" misparse (T4) ---
+
+test('parseSchedule parses 11:00 - 1:00 PM as 11:00-13:00 same day', () => {
+  const events = parseScheduleText('Class 11:00 - 1:00 PM', new Date());
+  assert.equal(events.length, 1);
+  assert.equal(events[0].startTime, '11:00');
+  assert.equal(events[0].endTime, '13:00');
+  assert.equal(events[0].endTimeNextDay, false);
+});
+
+test('R7 W12: "11:00 PM - 1:00 AM" still parses as an overnight wrap', () => {
+  const events = parseScheduleText('Class 11:00 PM - 1:00 AM', new Date());
+  assert.equal(events.length, 1);
+  assert.equal(events[0].startTime, '23:00');
+  assert.equal(events[0].endTime, '01:00');
+  assert.equal(events[0].endTimeNextDay, true);
+});
+
+test('R7 W12: "9:00 - 10:00 AM" still parses as 09:00-10:00', () => {
+  const events = parseScheduleText('Class 9:00 - 10:00 AM', new Date());
+  assert.equal(events.length, 1);
+  assert.equal(events[0].startTime, '09:00');
+  assert.equal(events[0].endTime, '10:00');
+  assert.equal(events[0].endTimeNextDay, false);
+});

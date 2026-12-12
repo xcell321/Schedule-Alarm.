@@ -43,7 +43,7 @@ test('load error distinguishes corrupt from transient', () => {
 // S40: permission is requested lazily — bootstrap never asks, the
 // first alarm creation does (once per session).
 test('permission is requested lazily', () => {
-  const bootstrap = extractFunctionBody(appSource, 'const bootstrap = async () => {');
+  const bootstrap = extractFunctionBody(appSource, 'const bootstrap = useCallback(async () => {');
   assert.doesNotMatch(bootstrap, /requestAlarmPermissions/);
 
   const saveNew = extractFunctionBody(appSource, 'const handleSaveNew = async (event: ScheduleEvent)');
@@ -151,4 +151,98 @@ test('toggle rollback branches cancel partial ids when the helper says so', () =
       toggleRepeat.indexOf('await cancelEventAlarms(rolledBack)'),
     'partial ids are cancelled after the rollback persist',
   );
+});
+
+// W8 (R7): handleSaveNew runs on the toggle chain, like handleUpdate —
+// a toggle and a save in the same moment serialise instead of
+// interleaving: a toggle ON whose reschedule yields in the pre-queue
+// awaits, then a save, must not orphan ids.
+test('handleSaveNew runs on the toggle chain', () => {
+  const saveNew = extractFunctionBody(appSource, 'const handleSaveNew = async (event: ScheduleEvent)');
+  assert.match(
+    saveNew,
+    /toggleChainRef\.current = toggleChainRef\.current\.catch\(\(\) => undefined\)\.then\(async \(\) => \{/,
+  );
+  assert.match(saveNew, /await toggleChainRef\.current\.catch\(\(\) => undefined\)/);
+  // No direct persist/reschedule outside the chain link.
+  const chainIdx = saveNew.indexOf('toggleChainRef.current = toggleChainRef.current');
+  assert.notEqual(chainIdx, -1, 'handleSaveNew must append to the toggle chain');
+  assert.ok(
+    saveNew.indexOf('await addEvent(') > chainIdx,
+    'persist runs inside the chain link',
+  );
+  assert.ok(
+    saveNew.indexOf('reschedule(toSave)') > chainIdx,
+    'reschedule runs inside the chain link',
+  );
+  assert.ok(
+    saveNew.indexOf('await toggleChainRef.current.catch(() => undefined)') > chainIdx,
+    'the chain is awaited before returning',
+  );
+});
+
+// W8 (R7): handleDelete runs on the toggle chain, like handleUpdate —
+// a toggle ON whose reschedule yields in the pre-queue awaits, then a
+// delete, must not re-schedule fresh ids for the deleted event (ghost
+// map entry, orphan rings until the next foreground reconcile).
+test('handleDelete runs on the toggle chain', () => {
+  const del = extractFunctionBody(appSource, 'const handleDelete = async (event: ScheduleEvent)');
+  assert.match(
+    del,
+    /toggleChainRef\.current = toggleChainRef\.current\.catch\(\(\) => undefined\)\.then\(async \(\) => \{/,
+  );
+  assert.match(del, /await toggleChainRef\.current\.catch\(\(\) => undefined\)/);
+  // No direct delete outside the chain link.
+  const chainIdx = del.indexOf('toggleChainRef.current = toggleChainRef.current');
+  assert.notEqual(chainIdx, -1, 'handleDelete must append to the toggle chain');
+  assert.ok(
+    del.indexOf('await deleteEventThenCancel(') > chainIdx,
+    'the delete runs inside the chain link',
+  );
+  assert.ok(
+    del.indexOf('await toggleChainRef.current.catch(() => undefined)') > chainIdx,
+    'the chain is awaited before returning',
+  );
+});
+
+// W4 (R7, D1): a record-only save surfaces the alarm strip — the save
+// still succeeds with alarms off, but the user is told so with an
+// Alert instead of only the "Saved" toast. Same for the matching
+// record-only path in handleUpdate.
+test('record-only save surfaces the alarm strip instead of only a toast', () => {
+  const saveNew = extractFunctionBody(appSource, 'const handleSaveNew = async (event: ScheduleEvent)');
+  // The record-only `} else {` is the LAST else before the Detail
+  // navigation — the rollback `} else {` sits inside the `if
+  // (!recordOnly)` block above it.
+  const detailIdx = saveNew.indexOf("setScreen({ name: 'detail'");
+  const recordOnlyElse = saveNew.lastIndexOf('} else {', detailIdx);
+  assert.notEqual(recordOnlyElse, -1, 'record-only branch must exist');
+  const recordOnlyBranch = saveNew.slice(recordOnlyElse, detailIdx);
+  assert.match(
+    recordOnlyBranch,
+    /Alert\.alert\(\s*'Saved without alarms',\s*'All ring times for this event had already passed, so it was saved as a record with alarms off\.',\s*\)/,
+  );
+  assert.doesNotMatch(recordOnlyBranch, /showSaveNotice/);
+
+  const update = extractFunctionBody(appSource, 'const handleUpdate = async (event: ScheduleEvent)');
+  assert.match(
+    update,
+    /Alert\.alert\(\s*'Saved without alarms',\s*'All ring times for this event had already passed, so it was saved as a record with alarms off\.',\s*\)/,
+  );
+  // The Alert is gated on the record-only path, not on a title-only
+  // edit of a past event (which also skips the reschedule).
+  assert.match(update, /recordOnly = true/);
+  const alertIdx = update.indexOf("'Saved without alarms'");
+  assert.ok(
+    update.indexOf('if (recordOnly)') !== -1 && update.indexOf('if (recordOnly)') < alertIdx,
+    'the strip Alert is shown only on the record-only path',
+  );
+});
+
+// W13 (R7): a failed delete names the delete — the old copy said
+// "Couldn't save" on the delete path.
+test('delete failure names the delete, not the save', () => {
+  const del = extractFunctionBody(appSource, 'const handleDelete = async (event: ScheduleEvent)');
+  assert.match(del, /Alert\.alert\("Couldn't delete", "Couldn't delete — try again\."\)/);
+  assert.doesNotMatch(del, /Alert\.alert\("Couldn't save"/);
 });

@@ -5,7 +5,8 @@ import type { ScheduleOutcome } from '../lib/notifications';
 import { detailFormIsDirty, formFieldsFromEvent } from '../lib/detailForm';
 import { alarmLabel, RINGTONES } from '../lib/types';
 import { MS_PER_MINUTE } from '../lib/constants';
-import { fieldErrors, deriveEndTimeNextDay, type EventField } from '../lib/validateEvent';
+import { fieldErrors, deriveEndTimeNextDay, durationWarning, type EventField } from '../lib/validateEvent';
+import { requestDiscardConfirmation, shouldPromptDiscard } from '../lib/discardPrompt';
 import { alarmTimeDisplay } from '../lib/alarmTimes';
 import { toLocalIsoDate } from '../lib/dates';
 import { formatDateLong, formatTime12h } from '../lib/parseSchedule';
@@ -73,17 +74,16 @@ export default function EventDetailScreen({ event, onBack, onUpdate, onDelete, o
   }, [event, editing]);
 
   /** D6/W36: Android Back prompts before an in-progress edit is lost.
-   * A clean screen returns false so App's handler navigates home. */
+   * A clean screen returns false so App's handler navigates home.
+   * R7-W9: the prompt is the one shared helper, so the copy matches
+   * every other back path. */
   useEffect(() => {
     const sub = BackHandler.addEventListener('hardwareBackPress', () => {
-      if (
+      const dirty =
         editing &&
-        detailFormIsDirty({ title, date, startTime, endTime, location, repeatDays }, event)
-      ) {
-        Alert.alert('Discard changes?', 'Your unsaved edits will be lost.', [
-          { text: 'Keep editing', style: 'cancel' },
-          { text: 'Discard', style: 'destructive', onPress: onBack },
-        ]);
+        detailFormIsDirty({ title, date, startTime, endTime, location, repeatDays }, event);
+      if (shouldPromptDiscard(dirty)) {
+        requestDiscardConfirmation(dirty, onBack);
         return true;
       }
       return false;
@@ -91,9 +91,27 @@ export default function EventDetailScreen({ event, onBack, onUpdate, onDelete, o
     return () => sub.remove();
   }, [editing, title, date, startTime, endTime, location, repeatDays, event, onBack]);
 
+  /** R7-W9: the header Back goes through the same shared discard prompt
+   * as hardware Back — iOS has no hardware Back, so before this the
+   * prompt never appeared there. Clean goes straight back. */
+  const handleBack = () => {
+    const dirty =
+      editing &&
+      detailFormIsDirty({ title, date, startTime, endTime, location, repeatDays }, event);
+    requestDiscardConfirmation(dirty, onBack);
+  };
+
   const firstAlarm = event.alarms.find((a) => a.enabled) ?? event.alarms[0];
   const ringtoneName =
     RINGTONES.find((r) => r.id === firstAlarm?.ringtoneId)?.name ?? 'Morning Bell';
+
+  /** R7 W5: non-blocking duration warning on the edit form — warns
+   * only, never blocks the save. Derived from the edited times, so a
+   * 23:30–00:30 event edited to start 08:00 warns about the 16.5 h
+   * stretch instead of saving silently. */
+  const longWarning = editing
+    ? durationWarning(startTime, endTime, deriveEndTimeNextDay(startTime, endTime))
+    : null;
 
   /** Cancel discards every typed edit (W5): the form is re-derived
    * from the current event props, so reopening Edit shows the
@@ -177,7 +195,7 @@ export default function EventDetailScreen({ event, onBack, onUpdate, onDelete, o
       <ScrollView contentContainerStyle={{ padding: spacing.lg, paddingBottom: 32 }} keyboardShouldPersistTaps="handled">
         <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
           <View style={{ flexDirection: 'row', alignItems: 'center' }}>
-            <Pressable onPress={onBack} hitSlop={12} style={{ paddingRight: 12 }} accessibilityLabel="Back" accessibilityRole="button">
+            <Pressable onPress={handleBack} hitSlop={12} style={{ paddingRight: 12 }} accessibilityLabel="Back" accessibilityRole="button">
               <Text style={{ fontSize: 20, fontWeight: '700', color: colors.ink }}>{'< '}</Text>
             </Pressable>
             <Text style={{ fontSize: 20, fontWeight: '700', color: colors.ink }}>Event</Text>
@@ -261,6 +279,7 @@ export default function EventDetailScreen({ event, onBack, onUpdate, onDelete, o
                   {formErrors.endTime ? <Text style={errorText}>{formErrors.endTime}</Text> : null}
                 </View>
               </View>
+              {longWarning ? <Text style={warningText}>{longWarning}</Text> : null}
               <Text style={[label, { marginTop: 12 }]}>LOCATION</Text>
               <TextInput
                 ref={locationRef}
@@ -452,15 +471,20 @@ export default function EventDetailScreen({ event, onBack, onUpdate, onDelete, o
           <Text style={{ fontSize: 14, fontWeight: '600', color: colors.navy }}>Change ›</Text>
         </Pressable>
 
-        {/* edit / delete */}
-        <View style={{ flexDirection: 'row', marginTop: 20 }}>
-          <View style={{ flex: 1, marginRight: 8 }}>
-            <PrimaryButton title="Edit event" onPress={() => setEditing(true)} />
+        {/* edit / delete — hidden while editing (R7-W17): the "Edit
+         * event" button is dead there (editing is already on), and the
+         * header Edit/Cancel toggle is the single edit control while
+         * "Save changes" is the only filled navy primary. */}
+        {!editing && (
+          <View style={{ flexDirection: 'row', marginTop: 20 }}>
+            <View style={{ flex: 1, marginRight: 8 }}>
+              <PrimaryButton title="Edit event" onPress={() => setEditing(true)} />
+            </View>
+            <View style={{ flex: 1, marginLeft: 8 }}>
+              <PrimaryButton title="Delete" variant="dangerOutline" onPress={confirmDelete} />
+            </View>
           </View>
-          <View style={{ flex: 1, marginLeft: 8 }}>
-            <PrimaryButton title="Delete" variant="dangerOutline" onPress={confirmDelete} />
-          </View>
-        </View>
+        )}
         <Text style={{ fontSize: 13, color: colors.muted, textAlign: 'center', marginTop: 16 }}>
           Changes update the alarm automatically.
         </Text>
@@ -489,3 +513,7 @@ const errorField = { borderColor: colors.danger, borderWidth: 1 } as const;
 
 /** Inline field error text (D13). */
 const errorText = { fontSize: 13, color: colors.danger, marginTop: 4 } as const;
+
+/** Non-blocking duration warning text (R7 W5) — amber, not red: the
+ * edit still saves, the warning only asks the user to double-check. */
+const warningText = { fontSize: 13, color: colors.amberDark, marginTop: 4 } as const;

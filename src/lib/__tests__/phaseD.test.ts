@@ -260,10 +260,23 @@ test('D6: App and screens respect safe areas, handle Android Back, and the + but
   }
   const upload = read('src/screens/UploadScreen.tsx');
   assert.match(upload, /BackHandler/, 'Upload registers a Back handler');
-  assert.match(upload, /Discard changes\?/, 'Upload prompts before losing a draft');
+  assert.match(
+    upload,
+    /requestDiscardConfirmation\(isDirty, onBack\)/,
+    'Upload routes Back through the shared discard prompt',
+  );
   const detail = read('src/screens/EventDetailScreen.tsx');
   assert.match(detail, /BackHandler/, 'Detail registers a Back handler');
-  assert.match(detail, /Discard changes\?/, 'Detail prompts before losing an in-progress edit');
+  assert.match(
+    detail,
+    /requestDiscardConfirmation\(dirty, onBack\)/,
+    'Detail routes Back through the shared discard prompt',
+  );
+  // R7-W9: the prompt copy itself lives in the one shared helper, not
+  // in each screen — the screens only pass their dirty flag.
+  const helper = read('src/lib/discardPrompt.ts');
+  assert.match(helper, /Discard changes\?/, 'the shared helper shows the discard prompt');
+  assert.match(helper, /Your unsaved changes will be lost\./, 'the shared prompt names the loss');
   const nav = read('src/components/BottomNav.tsx');
   assert.doesNotMatch(nav, /marginTop: -28/, 'the centre + button no longer uses a negative marginTop');
   const home = read('src/screens/HomeScreen.tsx');
@@ -515,20 +528,8 @@ test('R6 W11: Settings Back prompts only when the alarms are dirty', () => {
     'dirtiness compares the current alarms to the event alarms',
   );
   assert.ok(
-    src.includes("Alert.alert('Discard changes?', 'Your unsaved alarm changes will be lost.',"),
-    'a dirty Back shows the discard prompt',
-  );
-  assert.ok(
-    src.includes("{ text: 'Cancel', style: 'cancel' }"),
-    'Cancel keeps the edit',
-  );
-  assert.ok(
-    src.includes("{ text: 'Discard', style: 'destructive', onPress: onBack }"),
-    'Discard calls onBack',
-  );
-  assert.ok(
-    src.includes('if (!isDirty)'),
-    'a clean Back calls onBack directly instead of prompting',
+    src.includes('requestDiscardConfirmation(isDirty, onBack)'),
+    'Back routes through the shared discard prompt with the dirty flag',
   );
   assert.ok(
     src.includes('onPress={handleBack}'),
@@ -538,5 +539,24 @@ test('R6 W11: Settings Back prompts only when the alarms are dirty', () => {
     src,
     /<Pressable onPress=\{onBack\} hitSlop=\{12\}/,
     'Back no longer calls onBack unconditionally',
+  );
+  // R7-W9: the prompt itself — copy, buttons, and the clean-back
+  // shortcut — lives in the one shared helper, not in the screen.
+  const helper = read('src/lib/discardPrompt.ts');
+  assert.ok(
+    helper.includes("Alert.alert('Discard changes?', 'Your unsaved changes will be lost.',"),
+    'a dirty Back shows the shared discard prompt',
+  );
+  assert.ok(
+    helper.includes("{ text: 'Keep editing', style: 'cancel' }"),
+    'Keep editing keeps the edit',
+  );
+  assert.ok(
+    helper.includes("{ text: 'Discard', style: 'destructive', onPress: onDiscard }"),
+    'Discard calls onDiscard',
+  );
+  assert.ok(
+    helper.includes('if (!shouldPromptDiscard(dirty))'),
+    'a clean Back calls onDiscard directly instead of prompting',
   );
 });

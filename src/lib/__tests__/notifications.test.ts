@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { NOTIFICATION_IDS_KEY, createCachedLoader, findOrphanIds, getOsScheduledNotificationIds, getSnoozeId, parseIdMap, planOneEvent, planReconciliation, readIdMap, reconcileIsDirty, recordSnoozeId, reportedPartialCount, rescheduleEventAlarms, sanitizeIdMap, scheduleSnooze, schedulingOutcomeCopy, shouldCancelAllOnUnreadableMap, summarisePartialFailure, summariseScheduling, unrecordedPartialCount, withPartialEventIds } from '../notifications';
+import { NOTIFICATION_IDS_KEY, cancelEventAlarms, createCachedLoader, findOrphanIds, getOsScheduledNotificationIds, getSnoozeId, parseIdMap, planOneEvent, planReconciliation, readIdMap, reconcileAlarms, reconcileAlarmsFresh, reconcileIsDirty, recordSnoozeId, reportedPartialCount, rescheduleEventAlarms, sanitizeIdMap, scheduleSnooze, schedulingOutcomeCopy, shouldCancelAllOnUnreadableMap, summarisePartialFailure, summariseScheduling, unrecordedPartialCount, withPartialEventIds } from '../notifications';
 import { computeAlarmTimes, isPastEvent } from '../alarmTimes';
 import { runExclusive } from '../storage';
 import { addDaysIso, toLocalIsoDate } from '../dates';
@@ -847,4 +847,170 @@ test('R6-W5: partial failure carries idMapUnreadable', () => {
     summarisePartialFailure({ granted: true, scheduled: 0, skippedPast: 0, idMapUnreadable: true }),
     { status: 'failed', scheduled: 0, skippedPast: 0, idMapUnreadable: true },
   );
+});
+
+// ---------------------------------------------------------------------------
+// R7-W6 (T9)
+// ---------------------------------------------------------------------------
+
+// R7-W6: on an unreadable id-map, cancelEventAlarms used to return
+// silently (void) while the deleted event's OS alarms kept ringing —
+// the caller reported success. Now it returns a result: failed with
+// the flag, so the caller can say so. The map is seeded via the same
+// in-memory AsyncStorage patch the R5-A5 tests use; the native bridge
+// is never touched (the unreadable path needs no bridge call).
+test('R7-W6: cancelEventAlarms reports failed on an unreadable map', async (t) => {
+  const store = new Map<string, string>();
+  store.set(NOTIFICATION_IDS_KEY, 'not json{');
+  const origGetItem = AsyncStorage.getItem;
+  const origSetItem = AsyncStorage.setItem;
+  AsyncStorage.getItem = async (key: string) => store.get(key) ?? null;
+  AsyncStorage.setItem = async (key: string, value: string) => {
+    store.set(key, value);
+  };
+  t.after(() => {
+    AsyncStorage.getItem = origGetItem;
+    AsyncStorage.setItem = origSetItem;
+  });
+
+  assert.deepEqual(await cancelEventAlarms(makeEvent()), {
+    status: 'failed',
+    idMapUnreadable: true,
+  });
+  // The corrupt bytes are still there — nothing cleared the map.
+  assert.equal(store.get(NOTIFICATION_IDS_KEY), 'not json{');
+});
+
+// R7-W6 regression pin: cancel with a readable map still returns ok —
+// here the map holds another event's ids and none for this event, so
+// there is nothing to cancel and no bridge call is needed.
+test('R7-W6: cancel with a readable map still returns ok', async (t) => {
+  const store = new Map<string, string>();
+  store.set(NOTIFICATION_IDS_KEY, '{"other-event": ["x"]}');
+  const origGetItem = AsyncStorage.getItem;
+  const origSetItem = AsyncStorage.setItem;
+  AsyncStorage.getItem = async (key: string) => store.get(key) ?? null;
+  AsyncStorage.setItem = async (key: string, value: string) => {
+    store.set(key, value);
+  };
+  t.after(() => {
+    AsyncStorage.getItem = origGetItem;
+    AsyncStorage.setItem = origSetItem;
+  });
+
+  assert.deepEqual(await cancelEventAlarms(makeEvent()), { status: 'ok' });
+  assert.equal(store.get(NOTIFICATION_IDS_KEY), '{"other-event": ["x"]}');
+});
+
+// ---------------------------------------------------------------------------
+// R7-W7 (T10)
+// ---------------------------------------------------------------------------
+
+// R7-W7: on a map-write failure the ids were scheduled but never
+// recorded — `scheduled` still reports 0 (only recorded ids count, see
+// reportedPartialCount), but the outcome carries the ids as
+// `unrecordedIds` so the rollback can cancel them directly by id.
+test('R7-W7: summarisePartialFailure carries unrecorded ids on map-write failure', () => {
+  const outcome = summarisePartialFailure({
+    granted: true,
+    scheduled: 0,
+    skippedPast: 0,
+    mapWriteFailed: true,
+    unrecordedIds: ['id-1', 'id-2'],
+  });
+  assert.deepEqual(outcome, {
+    status: 'failed',
+    scheduled: 0,
+    skippedPast: 0,
+    mapWriteFailed: true,
+    unrecordedIds: ['id-1', 'id-2'],
+  });
+  // Without unrecorded ids the shape is unchanged — no empty field.
+  assert.deepEqual(
+    summarisePartialFailure({ granted: true, scheduled: 0, skippedPast: 0, mapWriteFailed: true }),
+    { status: 'failed', scheduled: 0, skippedPast: 0, mapWriteFailed: true },
+  );
+});
+
+// ---------------------------------------------------------------------------
+// R7-W2 (T11)
+// ---------------------------------------------------------------------------
+
+// R7-W2: reconcile used to capture the events list at call time, then
+// await getNativeModules / checkPermission / ensureAlarmChannel before
+// entering the queue — a toggle or save landing in that gap was
+// silently wiped, outcome 'ok'. The fresh entry reads the list from a
+// thunk INSIDE the runExclusive entry, so it always rebuilds from the
+// latest events. Under node the bridge load rejects before the entry
+// runs, so the entry-time read itself is pinned by the source test
+// below; this runtime test pins the other half — the thunk is NOT read
+// at call time, even while the queue is held and the list mutates.
+test('reconcileAlarmsFresh reads events inside the queue entry', async () => {
+  const listA = [makeEvent()];
+  const listB = [makeEvent({ id: 'test-event-b', title: 'Test Event B' })];
+  let current = listA;
+  let calls = 0;
+  const getEvents = () => {
+    calls += 1;
+    return current;
+  };
+  // Hold the write queue, so the entry cannot run yet.
+  let releaseQueue!: () => void;
+  const held = runExclusive(
+    () =>
+      new Promise<void>((resolve) => {
+        releaseQueue = resolve;
+      }),
+  );
+  try {
+    const outcomePromise = reconcileAlarmsFresh(getEvents);
+    // The list mutates between the call and the entry running — the
+    // stale list A must never be read.
+    current = listB;
+    assert.equal(calls, 0, 'the thunk must not be read before the queue entry runs');
+    const outcome = await outcomePromise;
+    // Under node the bridge load rejects before the entry runs, so no
+    // read happens here at all — the entry-time read is pinned by the
+    // source test below, not by this count.
+    assert.equal(calls, 0, 'no eager read happened at call time');
+    assert.equal(outcome.status, 'failed');
+  } finally {
+    // Never leave the held queue entry hanging when the test fails.
+    releaseQueue();
+    await held;
+  }
+});
+
+// R7-W2 (source pin): the thunk is invoked inside the runExclusive
+// callback of reconcileAlarmsInner — never before it — so the entry
+// rebuilds from the latest events. Same style as the R6-W4 pin.
+test('reconcileAlarmsFresh invokes the thunk inside the queue entry', () => {
+  const fn = extractFunctionBody(
+    notificationsSource,
+    'export async function reconcileAlarmsInner(',
+  );
+  const queueStart = fn.indexOf('await runExclusive(async () => {');
+  assert.notEqual(queueStart, -1, 'runExclusive callback not found');
+  const queueBody = extractFunctionBody(fn.slice(queueStart), 'await runExclusive(async () => {');
+  // The entry reads the events itself, from the thunk.
+  assert.match(queueBody, /const events = getEvents\(\);/);
+  // ...and nothing before the entry reads them.
+  const beforeQueue = fn.slice(0, queueStart);
+  assert.doesNotMatch(beforeQueue, /getEvents\(\)/);
+  // The plan is built from those fresh events, inside the entry too.
+  assert.match(queueBody, /planReconciliation\(events\)/);
+  assert.doesNotMatch(beforeQueue, /planReconciliation\(/);
+});
+
+// R7-W2 regression pin: the existing reconcileAlarms(events) behaviour
+// is unchanged — it delegates to the fresh entry with the passed list,
+// and under node (bridge unavailable) it still reports the same failed
+// outcome as before.
+test('reconcileAlarms delegates to the fresh entry with unchanged behaviour', async () => {
+  const outcome = await reconcileAlarms([makeEvent()]);
+  assert.equal(outcome.status, 'failed');
+  assert.equal(outcome.scheduled, 0);
+  assert.equal(outcome.skippedPast, 0);
+  const fn = extractFunctionBody(notificationsSource, 'export async function reconcileAlarms(');
+  assert.match(fn, /return reconcileAlarmsFresh\(\(\) => events\);/);
 });

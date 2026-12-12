@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { AccessibilityInfo, ActivityIndicator, Alert, AppState, BackHandler, Pressable, SafeAreaView, Text, View } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
 import * as Notifications from 'expo-notifications';
@@ -8,10 +8,12 @@ import { addEvent, deleteEvent, loadEvents, loadErrorCopy, saveEvents, updateEve
 import { createToggleGuard, nextRepeatState, nextToggleState, rollbackToggle, shouldCancelPartialIds, shouldRollbackToggle, toggleOutcomeNeedsAlert } from './src/lib/toggleChain';
 import {
   cancelEventAlarms,
-  reconcileAlarms,
+  cancelNotificationsByIds,
+  reconcileAlarmsFresh,
   requestAlarmPermissions,
   rescheduleEventAlarms,
   schedulingOutcomeCopy,
+  type CancelOutcome,
   type ScheduleOutcome,
 } from './src/lib/notifications';
 import { deleteEventThenCancel, resolveSeedSave, shouldRollbackSave } from './src/lib/eventActions';
@@ -21,6 +23,7 @@ import { isAlarmTimePast, isEventStartFuture, isPastEvent } from './src/lib/alar
 import { seedEvents } from './src/data/seedEvents';
 import { colors } from './src/theme';
 import SplashScreen from './src/screens/SplashScreen';
+import ScreenTransition from './src/components/ScreenTransition';
 import HomeScreen from './src/screens/HomeScreen';
 import UploadScreen from './src/screens/UploadScreen';
 import EventDetailScreen from './src/screens/EventDetailScreen';
@@ -100,8 +103,12 @@ export default function App() {
 
   // D6/W36: Android Back navigates Detail/Upload/Settings back instead
   // of exiting the app. Screen-level handlers (Upload drafts, Detail
-  // edits) are registered after this one and run first — when one of
-  // them prompts "Discard changes?" and returns true, this one never runs.
+  // edits, Settings alarm edits) are registered after this one and run
+  // first — when one of them prompts "Discard changes?" and returns
+  // true, this one never runs. R7-W9: that is what guards the settings
+  // → detail navigation below — the Settings screen's own handler shows
+  // the shared discard prompt when its alarms are dirty, so this
+  // branch only runs once the back press is clean.
   useEffect(() => {
     const sub = BackHandler.addEventListener('hardwareBackPress', () => {
       if (screen.name === 'detail' || screen.name === 'upload') {
@@ -153,11 +160,19 @@ export default function App() {
   // reconciles with the empty list of a failed load and wipes the OS
   // schedule. Mirrors `loadError` for the once-subscribed listener.
   const loadErrorRef = useRef(false);
+  /** R7-W2: false until bootstrap has finished loading — the
+   * foreground listener ignores `active` events while it is false,
+   * so an empty-snapshot reconcile can never run during `loadEvents`
+   * (before bootstrap, `eventsRef.current` is still `[]`). */
+  const bootstrapDoneRef = useRef(false);
 
   /** Startup: load stored events, seed only when truly empty, then
    * reconcile the OS schedule once before clearing loading. On a failed
-   * or corrupt load, show the error state and change nothing (B5). */
-  const bootstrap = async () => {
+   * or corrupt load, show the error state and change nothing (B5).
+   * R7-W16 (D2): wrapped in `useCallback` with an empty dep array —
+   * it uses only refs and stable setters, so its identity is stable
+   * and the mount effect below still runs once. */
+  const bootstrap = useCallback(async () => {
     setLoading(true);
     setLoadError(false);
     setLoadStatus(null);
@@ -178,6 +193,7 @@ export default function App() {
         setLoadError(true);
         setLoadStatus(result.status);
         loadErrorRef.current = true;
+        bootstrapDoneRef.current = true;
         setLoading(false);
         return;
       }
@@ -191,6 +207,7 @@ export default function App() {
           setLoadError(true);
           setLoadStatus('error');
           loadErrorRef.current = true;
+          bootstrapDoneRef.current = true;
           setLoading(false);
           return;
         }
@@ -203,19 +220,25 @@ export default function App() {
       setLoadError(true);
       setLoadStatus('error');
       loadErrorRef.current = true;
+      bootstrapDoneRef.current = true;
       setLoading(false);
       return;
     }
     setEventsLatest(loaded);
     try {
-      const outcome = await reconcileAlarms(loaded);
+      // R7-W2: the fresh entry reads the list inside the queue entry
+      // from this thunk — never a snapshot captured at call time — so
+      // a toggle/save landing during the pre-queue awaits is rebuilt
+      // from, not wiped by, the reconcile.
+      const outcome = await reconcileAlarmsFresh(() => eventsRef.current);
       setLastOutcome(outcome);
     } catch {
-      // reconcileAlarms reports failures as an outcome, never throws;
+      // reconcileAlarmsFresh reports failures as an outcome, never throws;
       // this only guards the spinner against an unexpected throw.
     }
+    bootstrapDoneRef.current = true;
     setLoading(false);
-  };
+  }, []);
 
   // First run: set the foreground notification handler, bootstrap, and
   // re-sync with the OS every time the app comes to the foreground
@@ -234,13 +257,18 @@ export default function App() {
     });
     void bootstrap();
     const subscription = AppState.addEventListener('change', (nextState) => {
-      if (nextState === 'active' && !loadErrorRef.current) {
+      // R7-W2: no reconcile until bootstrap has finished loading —
+      // during loadEvents `eventsRef.current` is still `[]`, and a
+      // reconcile from that empty snapshot would wipe the OS schedule.
+      if (nextState === 'active' && bootstrapDoneRef.current && !loadErrorRef.current) {
         void (async () => {
           try {
-            const outcome = await reconcileAlarms(eventsRef.current);
+            // R7-W2: the fresh entry reads the list inside the queue
+            // entry from this thunk, never a snapshot at call time.
+            const outcome = await reconcileAlarmsFresh(() => eventsRef.current);
             setLastOutcome(outcome);
           } catch {
-            // reconcileAlarms reports failures as an outcome, never throws;
+            // reconcileAlarmsFresh reports failures as an outcome, never throws;
             // this only guards against an unexpected throw.
           }
         })();
@@ -250,7 +278,7 @@ export default function App() {
       subscription.remove();
       if (saveNoticeTimerRef.current) clearTimeout(saveNoticeTimerRef.current);
     };
-  }, []);
+  }, [bootstrap]);
 
   /** Records the latest scheduling outcome and tells the user when the
    * alarm is not actually set (B3). One place owns the message
@@ -285,44 +313,72 @@ export default function App() {
    * is not set, so Detail (toggle + reconcile) is the retry path
    * (R3-W16). S27: an event whose start is still ahead but whose ring
    * times have all passed saves as a record — alarms off, no refusal,
-   * no reschedule (there is nothing left to ring). */
+   * no reschedule (there is nothing left to ring). R7-W4 (D1): the
+   * strip is now surfaced — a record-only save shows a "Saved without
+   * alarms" Alert instead of only the "Saved" toast, so the user is
+   * told the alarms are off; the behaviour itself is unchanged.
+   * W8: the body runs on the toggle chain, like `handleUpdate` — a
+   * toggle and a save in the same moment serialise instead of
+   * interleaving two cancel+schedule pairs and orphaning ids. */
   const handleSaveNew = async (event: ScheduleEvent): Promise<boolean> => {
-    const recordOnly = isPastEvent(event) && isEventStartFuture(event);
-    if (isPastEvent(event) && !recordOnly) {
-      Alert.alert('This event already passed — pick a future date or time.');
-      return false;
-    }
-    const toSave = recordOnly ? withAllAlarmsDisabled(event) : event;
-    const saved = await addEvent(toSave);
-    if (!saved) {
-      Alert.alert("Couldn't save", "Couldn't save — try again.");
-      return false;
-    }
-    setEventsLatest((prev) => [...prev, toSave]);
-    if (!recordOnly) {
-      // S40: the first alarm creation is when permission is asked —
-      // lazily, once per session, never on cold start.
-      if (toSave.alarms.some((a) => a.enabled)) await ensureAlarmPermission();
-      const outcome = await reschedule(toSave);
-      if (shouldRollbackSave(outcome)) {
-        // W7: the alarm is not actually set — persist alarms OFF and
-        // cancel any partial ids, show the failure Alert via the
-        // outcome report, and show no "Saved" toast. The event is
-        // saved with alarms OFF; Detail stays the retry path (R3-W16).
-        const rolledBack = withAllAlarmsDisabled(toSave);
-        await updateEvent(rolledBack.id, rolledBack);
-        setEventsLatest((prev) => prev.map((e) => (e.id === rolledBack.id ? rolledBack : e)));
-        await cancelEventAlarms(rolledBack);
-        reportSchedulingOutcome(outcome);
-      } else {
-        reportSchedulingOutcome(outcome);
-        showSaveNotice(`Saved “${toSave.title}”`);
+    let result = false;
+    toggleChainRef.current = toggleChainRef.current.catch(() => undefined).then(async () => {
+      const recordOnly = isPastEvent(event) && isEventStartFuture(event);
+      if (isPastEvent(event) && !recordOnly) {
+        Alert.alert('This event already passed — pick a future date or time.');
+        return;
       }
-    } else {
-      showSaveNotice(`Saved “${toSave.title}”`);
-    }
-    setScreen({ name: 'detail', eventId: toSave.id });
-    return true;
+      const toSave = recordOnly ? withAllAlarmsDisabled(event) : event;
+      const saved = await addEvent(toSave);
+      if (!saved) {
+        Alert.alert("Couldn't save", "Couldn't save — try again.");
+        return;
+      }
+      setEventsLatest((prev) => [...prev, toSave]);
+      if (!recordOnly) {
+        // S40: the first alarm creation is when permission is asked —
+        // lazily, once per session, never on cold start.
+        if (toSave.alarms.some((a) => a.enabled)) await ensureAlarmPermission();
+        const outcome = await reschedule(toSave);
+        if (shouldRollbackSave(outcome)) {
+          // W7: the alarm is not actually set — persist alarms OFF and
+          // cancel any partial ids, show the failure Alert via the
+          // outcome report, and show no "Saved" toast. The event is
+          // saved with alarms OFF; Detail stays the retry path (R3-W16).
+          const rolledBack = withAllAlarmsDisabled(toSave);
+          await updateEvent(rolledBack.id, rolledBack);
+          setEventsLatest((prev) => prev.map((e) => (e.id === rolledBack.id ? rolledBack : e)));
+          // R7-W6: the cancel reports its result — a failed cancel (e.g.
+          // unreadable id-map) must Alert instead of reporting success
+          // while the event's OS alarms keep ringing.
+          const cancelResult = await cancelEventAlarms(rolledBack);
+          if (cancelResult.status === 'failed') {
+            Alert.alert("Couldn't cancel alarms", 'Some alarms could not be cancelled and may still ring.');
+          }
+          // R7-W7: ids the failed schedule left unrecorded are invisible
+          // to the map-based cancel above — cancel them directly by id.
+          if ((outcome.unrecordedIds?.length ?? 0) > 0) {
+            await cancelNotificationsByIds(outcome.unrecordedIds ?? []);
+          }
+          reportSchedulingOutcome(outcome);
+        } else {
+          reportSchedulingOutcome(outcome);
+          showSaveNotice(`Saved “${toSave.title}”`);
+        }
+      } else {
+        // R7-W4 (D1): the strip is surfaced, not silent — the save
+        // still succeeds as a record with alarms off, but the user is
+        // told so instead of only seeing the "Saved" toast.
+        Alert.alert(
+          'Saved without alarms',
+          'All ring times for this event had already passed, so it was saved as a record with alarms off.',
+        );
+      }
+      setScreen({ name: 'detail', eventId: toSave.id });
+      result = true;
+    });
+    await toggleChainRef.current.catch(() => undefined);
+    return result;
   };
 
   /** Returns true when the event was saved; false leaves the UI unchanged.
@@ -340,6 +396,11 @@ export default function App() {
       const dateTimeUnchanged = original !== undefined && isDateTimeUnchanged(original, event);
       let toSave = event;
       let skipReschedule = false;
+      // R7-W4: true only on the record-only path below (future start,
+      // ring times all passed) — a title-only edit of a past event
+      // also skips the reschedule but is NOT a strip, so it shows no
+      // Alert.
+      let recordOnly = false;
       if (isPastEvent(event)) {
         if (dateTimeUnchanged) {
           // Title-only edit of a past event: save it, do not reschedule —
@@ -348,6 +409,7 @@ export default function App() {
         } else if (isEventStartFuture(event)) {
           toSave = withAllAlarmsDisabled(event);
           skipReschedule = true;
+          recordOnly = true;
         } else {
           Alert.alert('This event already passed — pick a future date or time.');
           return;
@@ -368,9 +430,27 @@ export default function App() {
           const rolledBack = withAllAlarmsDisabled(toSave);
           await updateEvent(rolledBack.id, rolledBack);
           setEventsLatest((prev) => prev.map((e) => (e.id === rolledBack.id ? rolledBack : e)));
-          await cancelEventAlarms(rolledBack);
+          // R7-W6: the cancel reports its result — a failed cancel must
+          // Alert instead of reporting success while OS alarms ring on.
+          const cancelResult = await cancelEventAlarms(rolledBack);
+          if (cancelResult.status === 'failed') {
+            Alert.alert("Couldn't cancel alarms", 'Some alarms could not be cancelled and may still ring.');
+          }
+          // R7-W7: ids the failed schedule left unrecorded are invisible
+          // to the map-based cancel above — cancel them directly by id.
+          if ((outcome.unrecordedIds?.length ?? 0) > 0) {
+            await cancelNotificationsByIds(outcome.unrecordedIds ?? []);
+          }
         }
         reportSchedulingOutcome(outcome);
+      }
+      if (recordOnly) {
+        // R7-W4 (D1): same surface as a new record-only save — the
+        // save still succeeds with alarms off, but the user is told so.
+        Alert.alert(
+          'Saved without alarms',
+          'All ring times for this event had already passed, so it was saved as a record with alarms off.',
+        );
       }
       result = true;
     });
@@ -380,15 +460,39 @@ export default function App() {
 
   /** W30: the event is deleted from storage first; its alarms are
    * cancelled only after the delete returns true — a failed delete
-   * leaves the alarms intact. */
+   * leaves the alarms intact.
+   * W8: the body runs on the toggle chain, like `handleUpdate` — a
+   * toggle ON whose reschedule yields in the pre-queue awaits, then a
+   * delete, must not re-schedule fresh ids for the deleted event. */
   const handleDelete = async (event: ScheduleEvent) => {
-    const deleted = await deleteEventThenCancel(event, { deleteEvent, cancelEventAlarms });
-    if (!deleted) {
-      Alert.alert("Couldn't save", "Couldn't save — try again.");
-      return;
-    }
-    setEventsLatest((prev) => prev.filter((e) => e.id !== event.id));
-    setScreen({ name: 'home' });
+    toggleChainRef.current = toggleChainRef.current.catch(() => undefined).then(async () => {
+      // R7-W6: deleteEventThenCancel reports only the delete, so the
+      // cancel result is captured here — a failed cancel must Alert
+      // instead of reporting success while the deleted event's OS alarms
+      // keep ringing. (DeleteDeps still types the cancel as
+      // Promise<void>; the result travels via this holder — a plain
+      // `let` reassigned in the closure is narrowed away by tsc.)
+      const cancelResult: { current: CancelOutcome | null } = { current: null };
+      const deleted = await deleteEventThenCancel(event, {
+        deleteEvent,
+        cancelEventAlarms: async (target) => {
+          cancelResult.current = await cancelEventAlarms(target);
+        },
+      });
+      if (!deleted) {
+        Alert.alert("Couldn't delete", "Couldn't delete — try again.");
+        return;
+      }
+      if (cancelResult.current?.status === 'failed') {
+        Alert.alert(
+          "Couldn't cancel alarms",
+          'The event was deleted, but its alarms could not be cancelled and may still ring.',
+        );
+      }
+      setEventsLatest((prev) => prev.filter((e) => e.id !== event.id));
+      setScreen({ name: 'home' });
+    });
+    await toggleChainRef.current.catch(() => undefined);
   };
 
   /** Toggles one alarm to exactly the `next` value the Toggle computed
@@ -442,7 +546,18 @@ export default function App() {
           // the OS agree. The next-foreground reconcile stays as the
           // backstop only.
           if (shouldCancelPartialIds(outcome, next)) {
-            await cancelEventAlarms(rolledBack);
+            // R7-W6: the cancel reports its result — a failed cancel
+            // must Alert instead of silently leaving OS alarms ringing.
+            const cancelResult = await cancelEventAlarms(rolledBack);
+            if (cancelResult.status === 'failed') {
+              Alert.alert("Couldn't cancel alarms", 'Some alarms could not be cancelled and may still ring.');
+            }
+            // R7-W7: ids the failed schedule left unrecorded are
+            // invisible to the map-based cancel above — cancel them
+            // directly by id.
+            if ((outcome.unrecordedIds?.length ?? 0) > 0) {
+              await cancelNotificationsByIds(outcome.unrecordedIds ?? []);
+            }
           }
         }
         // S65: turning an alarm OFF never raises an alert.
@@ -498,7 +613,18 @@ export default function App() {
           // W6: same as the alarm toggle — cancel any partial ids the
           // failed schedule left ringing.
           if (shouldCancelPartialIds(outcome, next)) {
-            await cancelEventAlarms(rolledBack);
+            // R7-W6: the cancel reports its result — a failed cancel
+            // must Alert instead of silently leaving OS alarms ringing.
+            const cancelResult = await cancelEventAlarms(rolledBack);
+            if (cancelResult.status === 'failed') {
+              Alert.alert("Couldn't cancel alarms", 'Some alarms could not be cancelled and may still ring.');
+            }
+            // R7-W7: ids the failed schedule left unrecorded are
+            // invisible to the map-based cancel above — cancel them
+            // directly by id.
+            if ((outcome.unrecordedIds?.length ?? 0) > 0) {
+              await cancelNotificationsByIds(outcome.unrecordedIds ?? []);
+            }
           }
         }
         reportSchedulingOutcome(outcome, { silent: !toggleOutcomeNeedsAlert(next, outcome) });
@@ -587,9 +713,13 @@ export default function App() {
             <Text style={{ fontSize: 16, fontWeight: '700', color: colors.white }}>Retry</Text>
           </Pressable>
         </SafeAreaView>
-      ) : screen.name === 'splash' ? (
-        <SplashScreen onDone={() => setScreen({ name: 'home' })} />
-      ) : screen.name === 'home' ? (
+      ) : (
+        // R7-W18 (D8): every screen render enters through one fade +
+        // small slide, keyed by screen name so a navigation re-runs it.
+        <ScreenTransition screenKey={screen.name}>
+          {screen.name === 'splash' ? (
+            <SplashScreen onDone={() => setScreen({ name: 'home' })} />
+          ) : screen.name === 'home' ? (
         <HomeScreen
           events={events}
           scheduleOutcome={lastOutcome}
@@ -637,6 +767,8 @@ export default function App() {
           onToggleAlarm={handleToggleAlarm}
           onRequestPermissions={() => requestAlarmPermissions().catch(() => undefined)}
         />
+          )}
+        </ScreenTransition>
       )}
     </View>
   );

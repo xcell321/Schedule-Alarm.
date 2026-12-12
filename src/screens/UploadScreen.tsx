@@ -7,12 +7,13 @@ import type { ParsedEvent, ScheduleEvent } from '../lib/types';
 import type { ScheduleOutcome } from '../lib/notifications';
 import { fileNameFromUri } from '../lib/attachment';
 import { newAlarm, newEventId } from '../lib/types';
-import { fieldErrors, type EventField } from '../lib/validateEvent';
+import { deriveEndTimeNextDay, durationWarning, fieldErrors, type EventField } from '../lib/validateEvent';
+import { requestDiscardConfirmation, shouldPromptDiscard } from '../lib/discardPrompt';
 import { toLocalIsoDate } from '../lib/dates';
 import { formatDateLong, parseSchedule } from '../lib/parseSchedule';
 import PrimaryButton from '../components/PrimaryButton';
 import SchedulingStatusBanner from '../components/SchedulingStatusBanner';
-import { colors, radius, shadow, spacing } from '../theme';
+import { colors, radius, shadow, spacing, WEEKDAYS_FULL, WEEKDAYS_SHORT } from '../theme';
 
 type Props = {
   onBack: () => void;
@@ -63,20 +64,27 @@ export default function UploadScreen({ onBack, onSave, scheduleOutcome }: Props)
   const savingRef = useRef(false);
 
   /** D6/W36: Android Back prompts before a draft is lost. A clean
-   * screen returns false so App's handler navigates home. */
+   * screen returns false so App's handler navigates home. R7-W9: the
+   * prompt is the one shared helper, so the copy matches every other
+   * back path. */
+  const isDirty = drafts.length > 0 || text.trim() !== '' || attached !== null;
   useEffect(() => {
     const sub = BackHandler.addEventListener('hardwareBackPress', () => {
-      if (drafts.length > 0 || text.trim() !== '' || attached !== null) {
-        Alert.alert('Discard changes?', 'Your unsaved schedule draft will be lost.', [
-          { text: 'Keep editing', style: 'cancel' },
-          { text: 'Discard', style: 'destructive', onPress: onBack },
-        ]);
+      if (shouldPromptDiscard(isDirty)) {
+        requestDiscardConfirmation(isDirty, onBack);
         return true;
       }
       return false;
     });
     return () => sub.remove();
-  }, [drafts, text, attached, onBack]);
+  }, [isDirty, onBack]);
+
+  /** R7-W9: the header Back goes through the same shared discard prompt
+   * as hardware Back — iOS has no hardware Back, so before this the
+   * prompt never appeared there. Clean goes straight back. */
+  const handleBack = () => {
+    requestDiscardConfirmation(isDirty, onBack);
+  };
 
   const pickImage = async (fromCamera: boolean) => {
     try {
@@ -219,7 +227,20 @@ export default function UploadScreen({ onBack, onSave, scheduleOutcome }: Props)
   };
 
   const updateDraft = (index: number, patch: Partial<Draft>) => {
-    setDrafts((prev) => prev.map((d, i) => (i === index ? { ...d, ...patch } : d)));
+    // R7 W5: the next-day flag is re-derived from the edited times on
+    // every start/end patch, never carried stale from the parse — a
+    // 23:30–00:30 night class edited to start 08:00 must not keep a
+    // stale flag (or lack one) when it is saved.
+    setDrafts((prev) =>
+      prev.map((d, i) => {
+        if (i !== index) return d;
+        const next = { ...d, ...patch };
+        if (patch.startTime !== undefined || patch.endTime !== undefined) {
+          next.endTimeNextDay = deriveEndTimeNextDay(next.startTime, next.endTime) || undefined;
+        }
+        return next;
+      }),
+    );
     const draft = drafts[index];
     if (!draft) return;
     const changed = (Object.keys(patch) as (keyof Draft)[]).filter((k) =>
@@ -233,6 +254,18 @@ export default function UploadScreen({ onBack, onSave, scheduleOutcome }: Props)
       for (const field of changed) delete next[field];
       return { ...prev, [draft.id]: next };
     });
+  };
+
+  /** R7 W10: toggle one repeat day on a draft — same sorted-set shape
+   * as Detail's toggleRepeat, so saveDraft persists exactly what the
+   * card shows. */
+  const toggleDraftRepeatDay = (index: number, day: number) => {
+    const draft = drafts[index];
+    if (!draft) return;
+    const next = draft.repeatWeekdays.includes(day)
+      ? draft.repeatWeekdays.filter((d) => d !== day)
+      : [...draft.repeatWeekdays, day].sort((a, b) => a - b);
+    updateDraft(index, { repeatWeekdays: next });
   };
 
   const options: { label: string; sub: string; onPress: () => void }[] = [
@@ -250,7 +283,7 @@ export default function UploadScreen({ onBack, onSave, scheduleOutcome }: Props)
       >
       <ScrollView contentContainerStyle={{ padding: spacing.lg, paddingBottom: 32 }} keyboardShouldPersistTaps="handled">
         <View style={{ flexDirection: 'row', alignItems: 'center' }}>
-          <Pressable onPress={onBack} hitSlop={12} style={{ paddingRight: 12 }} accessibilityLabel="Back" accessibilityRole="button">
+          <Pressable onPress={handleBack} hitSlop={12} style={{ paddingRight: 12 }} accessibilityLabel="Back" accessibilityRole="button">
             <Text style={{ fontSize: 20, fontWeight: '700', color: colors.ink }}>{'< '}</Text>
           </Pressable>
           <Text style={{ fontSize: 20, fontWeight: '700', color: colors.ink }}>Add schedule</Text>
@@ -372,7 +405,11 @@ export default function UploadScreen({ onBack, onSave, scheduleOutcome }: Props)
             <Text style={{ fontSize: 16, fontWeight: '700', color: colors.ink, marginBottom: 12 }}>
               {parseFailed ? 'We could not find a date or time — fill it in:' : 'We found:'}
             </Text>
-            {drafts.map((d, i) => (
+            {drafts.map((d, i) => {
+              // R7 W5: non-blocking duration warning — warns only, the
+              // draft still saves.
+              const longWarning = durationWarning(d.startTime, d.endTime, d.endTimeNextDay ?? false);
+              return (
               <View
                 key={d.id}
                 style={{
@@ -456,6 +493,61 @@ export default function UploadScreen({ onBack, onSave, scheduleOutcome }: Props)
                     {draftErrors[d.id]?.endTime ? <Text style={errorText}>{draftErrors[d.id]?.endTime}</Text> : null}
                   </View>
                 </View>
+                {/* R7 W10: LOCATION + REPEAT rows — the draft card used to
+                 * render TITLE/DATE/START/END only while saveDraft silently
+                 * persisted location + repeatWeekdays. Both rows are
+                 * editable in place before save; saveDraft persists
+                 * exactly what the card shows. */}
+                <Text style={{ fontSize: 13, fontWeight: '600', color: colors.muted, marginTop: 12 }}>LOCATION</Text>
+                <TextInput
+                  value={d.location}
+                  accessibilityLabel="Location"
+                  onChangeText={(v) => updateDraft(i, { location: v })}
+                  placeholder="No location"
+                  placeholderTextColor={colors.muted}
+                  returnKeyType="done"
+                  style={field}
+                />
+                <Text style={{ fontSize: 13, fontWeight: '600', color: colors.muted, marginTop: 12 }}>REPEAT</Text>
+                <Text style={{ fontSize: 13, color: colors.muted, marginTop: 4 }}>
+                  {d.repeatWeekdays.length === 0
+                    ? 'Does not repeat'
+                    : [...d.repeatWeekdays].sort((a, b) => a - b).map((day) => WEEKDAYS_SHORT[day]).join(', ')}
+                </Text>
+                {/* Same labeled repeat chips as Detail — same labels,
+                 * same styling; no second chip component. */}
+                <View style={{ flexDirection: 'row', flexWrap: 'wrap', marginTop: 8 }}>
+                  {WEEKDAYS_SHORT.map((name, day) => {
+                    const on = d.repeatWeekdays.includes(day);
+                    return (
+                      <Pressable
+                        key={name}
+                        onPress={() => toggleDraftRepeatDay(i, day)}
+                        accessibilityLabel={`Repeat on ${WEEKDAYS_FULL[day]}`}
+                        accessibilityRole="checkbox"
+                        accessibilityState={{ checked: on }}
+                        style={{
+                          minWidth: 48,
+                          height: 48,
+                          borderRadius: 24,
+                          backgroundColor: on ? colors.navy : colors.white,
+                          borderWidth: 1,
+                          borderColor: on ? colors.navy : colors.line,
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          paddingHorizontal: 10,
+                          marginRight: 8,
+                          marginBottom: 8,
+                        }}
+                      >
+                        <Text style={{ fontSize: 13, fontWeight: '600', color: on ? colors.white : colors.ink }}>
+                          {on ? '✓ ' : ''}{name}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+                {longWarning ? <Text style={warningText}>{longWarning}</Text> : null}
                 <View style={{ marginTop: 12 }}>
                   <PrimaryButton
                     title={savingIndex === i ? 'Saving…' : 'Save this event'}
@@ -475,7 +567,8 @@ export default function UploadScreen({ onBack, onSave, scheduleOutcome }: Props)
                   </Text>
                 </Pressable>
               </View>
-            ))}
+              );
+            })}
           </View>
         )}
 
@@ -527,3 +620,7 @@ const errorField = { borderColor: colors.danger, borderWidth: 1 } as const;
 
 /** Inline field error text (D13). */
 const errorText = { fontSize: 13, color: colors.danger, marginTop: 4 } as const;
+
+/** Non-blocking duration warning text (R7 W5) — amber, not red: the
+ * draft still saves, the warning only asks the user to double-check. */
+const warningText = { fontSize: 13, color: colors.amberDark, marginTop: 4 } as const;
