@@ -182,7 +182,7 @@ export default function HomeScreen({ events, onOpenEvent, onAdd, onToggleAlarm, 
    * not yet reported a re-plan this session. A fresh reconcile on
    * open moves the horizon out and clears this. */
   const horizonExpiring = useMemo(
-    () => isHorizonExpiring(lastReconciledAt ?? lastOutcome?.at ?? null, now),
+    () => isHorizonExpiring(lastReconciledAt ?? lastOutcome?.lastSuccessfulReplanAt ?? null, now),
     [lastReconciledAt, lastOutcome, now],
   );
 

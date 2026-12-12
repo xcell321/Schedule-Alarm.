@@ -208,3 +208,57 @@ test('recordSchedulingOutcome persists the ring when it logs a failure (R7 W20)'
   assert.equal(reloaded.length, 1);
   assert.match(reloaded[0].reason, /read-back/i);
 });
+
+// ---------------------------------------------------------------------------
+// R9 W6: the horizon fallback reads the last *successful* re-plan only
+// ---------------------------------------------------------------------------
+
+test('a failed outcome never moves the successful re-plan timestamp (R9 W6)', async (t) => {
+  patchStore(t);
+  t.mock.timers.enable({ apis: ['Date'] });
+  t.after(() => t.mock.timers.reset());
+
+  await recordSchedulingOutcome({ status: 'ok', scheduled: 3, skippedPast: 0 });
+  const okAt = (await loadLastOutcome())?.at;
+  assert.ok(typeof okAt === 'string' && okAt.length > 0);
+  assert.equal((await loadLastOutcome())?.lastSuccessfulReplanAt, okAt);
+
+  // 25 days of failed outcomes, one per day: the horizon must still
+  // read the ok re-plan, while `at` keeps tracking the latest attempt.
+  for (let day = 0; day < 25; day += 1) {
+    t.mock.timers.tick(24 * 60 * 60 * 1000);
+    await recordSchedulingOutcome({ status: 'failed', scheduled: 0, skippedPast: 0 });
+  }
+
+  const reloaded = await loadLastOutcome();
+  assert.equal(reloaded?.status, 'failed');
+  assert.equal(reloaded?.lastSuccessfulReplanAt, okAt);
+  assert.ok(
+    typeof reloaded?.at === 'string' && (reloaded?.at ?? '') > (okAt as string),
+    'at is fresh while lastSuccessfulReplanAt stays at the ok outcome',
+  );
+});
+
+test('a denied outcome never moves the successful re-plan timestamp (R9 W6)', async (t) => {
+  patchStore(t);
+  t.mock.timers.enable({ apis: ['Date'] });
+  t.after(() => t.mock.timers.reset());
+
+  await recordSchedulingOutcome({ status: 'ok', scheduled: 3, skippedPast: 0 });
+  const okAt = (await loadLastOutcome())?.at;
+  assert.ok(typeof okAt === 'string' && okAt.length > 0);
+
+  // 25 days of denied outcomes, one per day.
+  for (let day = 0; day < 25; day += 1) {
+    t.mock.timers.tick(24 * 60 * 60 * 1000);
+    await recordSchedulingOutcome({ status: 'denied', scheduled: 0, skippedPast: 0 });
+  }
+
+  const reloaded = await loadLastOutcome();
+  assert.equal(reloaded?.status, 'denied');
+  assert.equal(reloaded?.lastSuccessfulReplanAt, okAt);
+  assert.ok(
+    typeof reloaded?.at === 'string' && (reloaded?.at ?? '') > (okAt as string),
+    'at is fresh while lastSuccessfulReplanAt stays at the ok outcome',
+  );
+});

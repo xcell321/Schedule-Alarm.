@@ -246,3 +246,58 @@ test('delete failure names the delete, not the save', () => {
   assert.match(del, /Alert\.alert\("Couldn't delete", "Couldn't delete — try again\."\)/);
   assert.doesNotMatch(del, /Alert\.alert\("Couldn't save"/);
 });
+
+// W5 (R9): a watchdog timeout must flow through the existing failure
+// branches — the four App persist awaits test the boolean, so the
+// conversion is pinned at the storage helpers, the single point that
+// guarantees a timed-out persist resolves `false` instead of
+// rejecting past the `!saved` branches.
+test('timed-out persist helpers resolve false so the App failure branches run (R9 W5)', () => {
+  const storagePath = join(dirname(fileURLToPath(import.meta.url)), '..', 'storage.ts');
+  const storageSrc = readFileSync(storagePath, 'utf8');
+  for (const helper of ['saveEvents', 'addEvent', 'updateEvent', 'deleteEvent']) {
+    const body = extractFunctionBody(storageSrc, `export async function ${helper}(`);
+    assert.match(
+      body,
+      /return runExclusive\(/,
+      `${helper} must run through runExclusive`,
+    );
+    assert.match(
+      body,
+      /\.catch\(\(\) => false\)/,
+      `${helper} must convert a runExclusive rejection (watchdog timeout) to false`,
+    );
+  }
+  // Each App persist await feeds a `!saved` branch — the branch the
+  // conversion lets a timeout reach.
+  for (const handler of [
+    'const handleSaveNew = async (event: ScheduleEvent)',
+    'const handleUpdate = async (event: ScheduleEvent)',
+    'const handleToggleAlarm = async (event: ScheduleEvent, alarm: AlarmSetting, next: boolean) => {',
+    'const handleToggleRepeat = async (event: ScheduleEvent, next: boolean) => {',
+  ]) {
+    const body = extractFunctionBody(appSource, handler);
+    assert.match(body, /const saved = await (addEvent|updateEvent)\(/);
+    assert.match(body, /if \(!saved\)/);
+  }
+});
+
+// R9-W9 (T9): a transient permission read must not consume the
+// one-time prompt — `ensureAlarmPermission` sets the ref only after a
+// definitive answer (granted or denied), never before the await and
+// never on a transient result, so the next save asks again.
+test('R9 W9: transient permission read does not consume the one-time prompt', () => {
+  const fn = extractFunctionBody(appSource, 'const ensureAlarmPermission = async () => {');
+  assert.match(fn, /requestAlarmPermissionsDetailed/);
+  const awaitIdx = fn.indexOf('await requestAlarmPermissionsDetailed()');
+  const setIdx = fn.indexOf('permissionRequestedRef.current = true');
+  assert.notEqual(awaitIdx, -1, 'the detailed call must be awaited');
+  assert.notEqual(setIdx, -1, 'the ref must still be set on a definitive answer');
+  assert.ok(
+    setIdx > awaitIdx,
+    'the ref is set only after the detailed call resolves, not before the await',
+  );
+  // Guarded on a definitive answer: granted or denied only — a
+  // transient result leaves the ref unset.
+  assert.match(fn, /status === 'granted' \|\| status === 'denied'/);
+});

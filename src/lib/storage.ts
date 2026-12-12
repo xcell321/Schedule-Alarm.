@@ -10,6 +10,12 @@ import { validateStoredEvent } from './validateEvent';
 
 export const EVENTS_KEY = '@schedule-alarm/events/v1';
 
+/** Repair-pending sidecar key (R9 W4, D1): holds the newest intended
+ * event list when a stale landing is detected, so a kill before the
+ * repair lands can still heal on the next launch. The main events key
+ * stays a plain JSON array — no migration, old payloads still parse. */
+export const REPAIR_PENDING_KEY = '@schedule-alarm/repair-pending/v1';
+
 /** Outcome of a storage load: 'ok' (valid array), 'empty' (nothing
  * stored yet), 'corrupt' (stored payload is not a JSON array),
  * 'error' (the read itself threw). */
@@ -136,6 +142,37 @@ async function loadStoredEvents(): Promise<LoadResult> {
   if (cachedEvents !== null) {
     return { status: cachedStatus, events: [...cachedEvents], droppedCount: cachedDroppedCount };
   }
+  // R9 W4 (D1): a repair-pending sidecar means a previous launch died
+  // after a stale landing but before the repair landed — the sidecar
+  // holds the newest intended list, so it is the truth: re-write it
+  // to EVENTS_KEY and serve it. A corrupt sidecar payload parses as
+  // absent (same rule as `parseStoredEvents`: corrupt means absent,
+  // never a crash), and a failed sidecar read is treated the same way
+  // — the normal disk read below still runs.
+  let pendingRaw: string | null = null;
+  try {
+    pendingRaw = await AsyncStorage.getItem(REPAIR_PENDING_KEY);
+  } catch {
+    // A failed sidecar read is treated like an absent sidecar —
+    // `pendingRaw` stays null and the normal disk read below runs.
+  }
+  if (pendingRaw !== null) {
+    const pending = parseStoredEvents(pendingRaw);
+    if (pending.status === 'ok' || pending.status === 'empty') {
+      // The re-write goes through `writeEvents`, so `latestEvents` /
+      // `lastLandedEvents` match disk afterwards and the sidecar is
+      // cleared once the healed list lands. If the re-write fails,
+      // the sidecar list is still served for this load and the
+      // sidecar stays, so the next load retries the heal.
+      const healed = await writeEvents(pending.events);
+      if (healed) {
+        cachedEvents = pending.events;
+        cachedStatus = pending.status;
+        cachedDroppedCount = pending.droppedCount;
+      }
+      return { status: pending.status, events: [...pending.events], droppedCount: pending.droppedCount };
+    }
+  }
   let raw: string | null;
   try {
     raw = await AsyncStorage.getItem(EVENTS_KEY);
@@ -225,6 +262,13 @@ let writeQueueStalled = false;
  * stall twice. */
 let stallRecorded = false;
 
+/** True while a stall persist is still owed (R9 W10): set when the
+ * watchdog's `persistFailureLog()` attempt fails, cleared when a
+ * later `persistFailureLog()` call returns `true`. The reset path
+ * retries while it is pending — one retry per reset, best-effort,
+ * never blocking the queue. */
+let stallPersistPending = false;
+
 /** How long a queued storage step may run before the watchdog rejects
  * it (S46). Local AsyncStorage writes are fast; 5s means something is
  * genuinely stuck, not slow. */
@@ -237,28 +281,103 @@ export function isWriteQueueStalled(): boolean {
 }
 
 /**
+ * Test-only restart seam (R9 W4): drops all in-memory write-queue
+ * state — `latestEvents`, `lastLandedEvents`, the queue chain, the
+ * generation counter, and the stall flags — the way a killed process
+ * restarts with none of it. The events cache is dropped separately
+ * via `clearEventsCache()`. Never called in production.
+ */
+export function resetWriteQueueStateForTests(): void {
+  writeQueue = Promise.resolve();
+  writeGeneration = 0;
+  latestEvents = null;
+  lastLandedEvents = null;
+  writeQueueStalled = false;
+  stallRecorded = false;
+  stallPersistPending = false;
+}
+
+/**
+ * Persists the newest intended list under the repair-pending sidecar
+ * (R9 W4, D1). Best-effort, direct `setItem`, never through
+ * `runExclusive` — the sidecar must land even while the queue is
+ * stalled or a hung step owns it. A failed sidecar write leaves the
+ * in-memory repair to fix disk; it never breaks the queue.
+ * Honest limit: the window is narrowed, not closed — this write is
+ * itself a `setItem` that can be interrupted, so a kill between the
+ * stale landing and this write landing still loses the newer state.
+ * What T4 guarantees: a kill *after* the sidecar lands heals on the
+ * next launch (see `loadStoredEvents`).
+ */
+function persistRepairPending(events: ScheduleEvent[]): void {
+  try {
+    void AsyncStorage.setItem(REPAIR_PENDING_KEY, JSON.stringify(events)).catch(() => {
+      // Best-effort: never let a background sidecar write raise an
+      // unhandled rejection or break the repair.
+    });
+  } catch {
+    // Best-effort: the in-memory repair still runs; the sidecar
+    // simply never existed for this stale landing.
+  }
+}
+
+/**
+ * Clears the repair-pending sidecar (R9 W4, D1). Best-effort, direct
+ * `removeItem`, never through `runExclusive`. Called when disk holds
+ * the newest intended state (`lastLandedEvents === latestEvents`),
+ * so a later load never heals an older list over a newer disk.
+ * Residual window, stated plainly: this remove is itself a bridge
+ * call that can be interrupted — a kill after the newest write lands
+ * but before this remove lands leaves a stale sidecar behind while
+ * disk already holds the newest list, and the next load would heal
+ * the older sidecar list over it. The window is one bridge call
+ * wide (the remove is issued synchronously right after the landing
+ * write, with no await between them), not the whole repair flight —
+ * that is the narrowing T4 buys, not a closed window.
+ */
+function clearRepairPending(): void {
+  try {
+    void AsyncStorage.removeItem(REPAIR_PENDING_KEY).catch(() => {
+      // Best-effort: a stale sidecar is harmless while disk holds
+      // the newest list; the next stale landing overwrites it.
+    });
+  } catch {
+    // Best-effort: same as a failed remove above.
+  }
+}
+
+/**
  * Drops the hung chain and starts a fresh one (R7 W3, D3). Honest
  * guarantee (R8 W1, D1): a late-settling hung step can still
  * transiently overwrite disk — its physical `setItem` was already in
  * flight and cannot be recalled. The stale step is detected the moment
  * it settles (generation stamp) and the newest intended state is
- * re-written immediately. Logs the stall via `logSchedulingFailure`
- * unless the watchdog already recorded this stall episode. A no-op
- * when the queue is not stalled, so a stray call can never break the
- * serialization of a healthy queue.
+ * re-written immediately. The watchdog already recorded the stall
+ * once, so this path never re-logs it. A no-op when the queue is
+ * not stalled, so a stray call can never break the serialization
+ * of a healthy queue.
  */
-export function resetStalledWriteQueue(reason: string): void {
+export function resetStalledWriteQueue(): void {
   if (!writeQueueStalled) return;
   writeQueue = Promise.resolve();
   writeQueueStalled = false;
-  if (!stallRecorded) {
-    logSchedulingFailure(reason);
-    // R8 W2 (D2): persist the stall in the failure ring — the
-    // in-memory log alone dies with the process, so the stall would
-    // never reach Home "Alarm history" after a restart. Best-effort:
-    // `persistFailureLog` writes AsyncStorage directly, never through
-    // `runExclusive`, so it cannot nest or break the queue.
-    void persistFailureLog();
+  // R9 W10: the old branch, guarded on `stallRecorded` being false,
+  // was dead — the guard could never be true, because the watchdog
+  // always sets `stallRecorded = true` in the same block that sets
+  // `writeQueueStalled = true`, and `writeQueueStalled` is the only
+  // way this reset path is entered. The branch is removed, not
+  // "fixed in place". Instead, retry a stall persist that failed
+  // while the queue was hung: the watchdog already logged the stall
+  // once, so nothing is re-logged here. One retry per reset; if it
+  // still fails, the flag stays pending for the next reset —
+  // best-effort, never blocking the queue. `persistFailureLog`
+  // writes AsyncStorage directly, never through `runExclusive`, so
+  // it cannot nest or break the queue.
+  if (stallPersistPending) {
+    stallPersistPending = false;
+    void persistFailureLog().then((ok) => {
+      stallPersistPending = !ok;
+    });
   }
   stallRecorded = false;
 }
@@ -279,7 +398,7 @@ export function runExclusive<T>(fn: () => Promise<T>, timeoutMs: number = WRITE_
   // is detected on settle and the newest state is re-written
   // immediately (R8 W1, D1).
   if (writeQueueStalled) {
-    resetStalledWriteQueue('Storage write queue stalled — starting fresh');
+    resetStalledWriteQueue();
   }
   const step = writeQueue.then(() => fn());
   const timed = new Promise<T>((resolve, reject) => {
@@ -297,7 +416,13 @@ export function runExclusive<T>(fn: () => Promise<T>, timeoutMs: number = WRITE_
         // R8 W2 (D2): persist the stall in the failure ring, so it
         // survives a restart and appears in Home "Alarm history".
         // Best-effort — a failed ring write never breaks the queue.
-        void persistFailureLog();
+        // R9 W10: capture the result — a persist that fails while
+        // storage is hung stays pending and is retried by the next
+        // queue reset (`resetStalledWriteQueue`), instead of the
+        // stall record silently never reaching the ring.
+        void persistFailureLog().then((ok) => {
+          stallPersistPending = !ok;
+        });
       }
       reject(new Error(`Storage write timed out after ${timeoutMs}ms`));
     }, timeoutMs);
@@ -308,28 +433,58 @@ export function runExclusive<T>(fn: () => Promise<T>, timeoutMs: number = WRITE_
         // issued since AND the last thing to land on disk is not the
         // newest intended state, this step is stale: its older payload
         // just overwrote the newer one. Re-write the newest intended
-        // state immediately as a fresh chain step (never nested
-        // `runExclusive` — this handler runs outside the step body,
-        // so it cannot deadlock). Both conjuncts matter: the
-        // generation check alone also fires for healthy FIFO order,
-        // where an earlier step settles before the newer write runs —
-        // and the repair itself is generation-stamped, so without the
-        // landed check each repair would spawn the next one forever.
-        // The repair write is itself generation-stamped, so a second
-        // stale landing re-triggers repair instead of silently
-        // winning.
+        // state immediately as a direct write (R9 W3, D4 — never
+        // queued, so a hung step ahead of it cannot starve it).
+        // Both conjuncts matter: the generation check alone also
+        // fires for healthy FIFO order, where an earlier step settles
+        // before the newer write runs — but its payload lands before
+        // the newer write, so disk already holds the newest list and
+        // the landed check holds the repair back. A second stale
+        // landing re-triggers repair through its own step's settled
+        // handler instead of silently winning.
         const newest = latestEvents;
         if (
+          value === true &&
           generationAtIssue < writeGeneration &&
           newest !== null &&
           lastLandedEvents !== newest &&
           !repairIssued
         ) {
           repairIssued = true;
-          void runExclusive(() => writeEvents(newest)).catch(() => {
-            // The repair hung; the watchdog already recorded the
-            // stall (surfaced by T2's stall path). Never let a
-            // background repair raise an unhandled rejection.
+          // R9 W4 (D1): persist the newest intended list under the
+          // repair-pending sidecar BEFORE issuing the direct repair,
+          // so a kill after this write lands can still heal on the
+          // next launch. Best-effort, direct `setItem`, never
+          // through `runExclusive`. Honest limit: the window is
+          // narrowed, not closed — a kill between the stale landing
+          // and this sidecar write landing still loses the newer
+          // state (see `persistRepairPending`).
+          persistRepairPending(latestEvents ?? newest);
+          // R9 W3 (D4): the repair bypasses the queue — it calls the
+          // raw `writeEvents` directly, never queued behind a hung
+          // step, so a hung newer write can no longer starve it.
+          // The re-read from R9 W2 stays: `latestEvents` is read at
+          // call time, `newest` is only the fallback for a cleared
+          // `latestEvents`.
+          // Honest limit: the direct write can still race a hung
+          // step that lands *after* it; that landing is itself a
+          // stale landing, so the hung step's own settled handler
+          // fires a repair for it. The wrong-disk window is bounded
+          // by the next repair, not eliminated.
+          void writeEvents(latestEvents ?? newest).then(() => {
+            // Post-write re-check: if the newest intended state
+            // moved on (or this write failed) while the direct write
+            // was in flight, re-issue once so the newest list still
+            // lands. One re-issue only — never a loop.
+            const current = latestEvents;
+            if (current !== null && lastLandedEvents !== current) {
+              void writeEvents(current).catch(() => {
+                // Best-effort repair: a failed re-issue leaves the
+                // next repair (or the next write) to fix disk.
+                // Never let a background repair raise an unhandled
+                // rejection.
+              });
+            }
           });
         }
         resolve(value);
@@ -354,8 +509,17 @@ export function runExclusive<T>(fn: () => Promise<T>, timeoutMs: number = WRITE_
   return timed;
 }
 
+/**
+ * R9 W5: a watchdog timeout must flow through the existing failure
+ * paths — every App handler only tests the boolean (`!saved` →
+ * Alert + rollback), so a `runExclusive` rejection bypassed ALL of
+ * them. The four helpers convert a rejection to `false` (one shape,
+ * used identically in all four). `runExclusive` itself is unchanged:
+ * the reconcile path in `notifications.ts` keeps its rejection
+ * behaviour.
+ */
 export async function saveEvents(events: ScheduleEvent[]): Promise<boolean> {
-  return runExclusive(() => writeEvents(events));
+  return runExclusive(() => writeEvents(events)).catch(() => false);
 }
 
 /** Raw write, no queue: called by `saveEvents` and by the
@@ -379,6 +543,14 @@ async function writeEvents(events: ScheduleEvent[]): Promise<boolean> {
     // The disk changed: the cache is stale, drop it (a failed write
     // leaves the cache alone — disk is unchanged then).
     clearEventsCache();
+    // R9 W4 (D1): disk now holds the newest intended state, so no
+    // repair is pending — clear the sidecar. Only when the landed
+    // payload is still the newest intent: a stale landing (an older
+    // payload landing after newer intent was set) must NOT clear it.
+    // Best-effort, direct `removeItem`, never through `runExclusive`.
+    if (lastLandedEvents === latestEvents) {
+      clearRepairPending();
+    }
     return true;
   } catch {
     return false;
@@ -386,13 +558,15 @@ async function writeEvents(events: ScheduleEvent[]): Promise<boolean> {
 }
 
 export async function addEvent(event: ScheduleEvent): Promise<boolean> {
+  // R9 W5: a watchdog timeout resolves `false`, never rejects — see
+  // `saveEvents`.
   return runExclusive(async () => {
     const result = await loadStoredEvents();
     if (result.status !== 'ok' && result.status !== 'empty') return false;
     const events = result.events;
     events.push(event);
     return writeEvents(events);
-  });
+  }).catch(() => false);
 }
 
 /**
@@ -416,6 +590,8 @@ export async function updateEvent(
   id: string,
   patch: Partial<ScheduleEvent>,
 ): Promise<boolean> {
+  // R9 W5: a watchdog timeout resolves `false`, never rejects — see
+  // `saveEvents`.
   return runExclusive(async () => {
     // S34: the explicit status gate addEvent/deleteEvent already had —
     // a failed or corrupt load is refused, never treated as empty.
@@ -436,13 +612,15 @@ export async function updateEvent(
     if (validateStoredEvent(merged) === null) return false;
     events[index] = merged;
     return writeEvents(events);
-  });
+  }).catch(() => false);
 }
 
 export async function deleteEvent(id: string): Promise<boolean> {
+  // R9 W5: a watchdog timeout resolves `false`, never rejects — see
+  // `saveEvents`.
   return runExclusive(async () => {
     const result = await loadStoredEvents();
     if (result.status !== 'ok' && result.status !== 'empty') return false;
     return writeEvents(result.events.filter((e) => e.id !== id));
-  });
+  }).catch(() => false);
 }

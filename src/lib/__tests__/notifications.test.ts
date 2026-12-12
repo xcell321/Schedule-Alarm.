@@ -4,9 +4,10 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { BRIDGE_TIMEOUT_MS, NOTIFICATION_IDS_KEY, cancelEventAlarms, createCachedLoader, findOrphanIds, getOsScheduledNotificationIds, getSnoozeId, parseIdMap, planOneEvent, planReconciliation, readIdMap, reconcileAlarms, reconcileAlarmsFresh, reconcileIsDirty, recordSnoozeId, reportedPartialCount, requestAlarmPermissions, rescheduleEventAlarms, sanitizeIdMap, scheduleOneAlarm, scheduleSnooze, schedulingOutcomeCopy, shouldCancelAllOnUnreadableMap, summarisePartialFailure, summariseScheduling, unrecordedPartialCount, withPartialEventIds } from '../notifications';
+import { BRIDGE_TIMEOUT_MS, NOTIFICATION_IDS_KEY, cancelEventAlarms, createCachedLoader, findOrphanIds, getOsScheduledNotificationIds, getSnoozeId, parseIdMap, planOneEvent, planReconciliation, readIdMap, reconcileAlarms, reconcileAlarmsFresh, reconcileIsDirty, recordSnoozeId, reportedPartialCount, requestAlarmPermissions, requestAlarmPermissionsDetailed, rescheduleEventAlarms, sanitizeIdMap, scheduleOneAlarm, scheduleSnooze, schedulingOutcomeCopy, shouldCancelAllOnUnreadableMap, summarisePartialFailure, summariseScheduling, unrecordedPartialCount, withPartialEventIds } from '../notifications';
 import { computeAlarmTimes, isPastEvent } from '../alarmTimes';
-import { runExclusive } from '../storage';
+import { runExclusive, EVENTS_KEY, saveEvents } from '../storage';
+import { RECONCILE_CHUNK_EVENTS } from '../constants';
 import { addDaysIso, toLocalIsoDate } from '../dates';
 import { newAlarm } from '../types';
 import type { ScheduleEvent } from '../types';
@@ -1094,6 +1095,32 @@ test('requestAlarmPermissions still awaits the system dialog (R8 W3)', async () 
 });
 
 // ---------------------------------------------------------------------------
+// R9-W9 (T9)
+// ---------------------------------------------------------------------------
+
+// R9-W9: a transient permission read must not consume the one-time
+// prompt — the first read times out (transient), the second succeeds
+// with granted, and the boolean wrapper is unchanged (false then true).
+test('a transient permission read does not consume the one-time prompt (R9 W9)', async () => {
+  const makeFlakyNative = () => {
+    let calls = 0;
+    return fakePermissionsNative({
+      getPermissionsAsync: () => {
+        calls += 1;
+        if (calls === 1) return new Promise<{ status: string }>(() => {});
+        return Promise.resolve({ status: 'granted' });
+      },
+    });
+  };
+  const detailedNative = makeFlakyNative();
+  assert.equal(await requestAlarmPermissionsDetailed(detailedNative), 'transient');
+  assert.equal(await requestAlarmPermissionsDetailed(detailedNative), 'granted');
+  const wrapperNative = makeFlakyNative();
+  assert.equal(await requestAlarmPermissions(wrapperNative), false);
+  assert.equal(await requestAlarmPermissions(wrapperNative), true);
+});
+
+// ---------------------------------------------------------------------------
 // R8-W4 (T4)
 // ---------------------------------------------------------------------------
 
@@ -1181,4 +1208,197 @@ test('a re-toggle after a timed-out schedule rings exactly once (R8 W4)', async 
   // The late first id was cancelled; the fresh second id was never
   // cancelled, so exactly one ring survives.
   assert.deepEqual(cancelled, ['late-1']);
+});
+
+// ---------------------------------------------------------------------------
+// R9-W11 (T11)
+// ---------------------------------------------------------------------------
+
+// R9-W11: a live reconcile runs through the fake native injected via
+// reconcileAlarms' optional second parameter (same seam shape as
+// scheduleOneAlarm / requestAlarmPermissionsDetailed — production
+// callers omit it and the lazy loader runs); the real bridge is never
+// mocked.
+type FakeReconcileNative = Parameters<typeof requestAlarmPermissionsDetailed>[0];
+
+function fakeReconcileNative(opts: {
+  scheduleNotificationAsync: (callIndex: number) => Promise<string>;
+  osIds?: string[];
+  cancelled: string[];
+  onScheduleStart?: (callIndex: number) => void;
+}): FakeReconcileNative {
+  let calls = 0;
+  return {
+    Platform: { OS: 'android' },
+    Notifications: {
+      SchedulableTriggerInputTypes: { DATE: 'DATE' },
+      AndroidImportance: { MAX: 5 },
+      getPermissionsAsync: async () => ({ status: 'granted' }),
+      getAllScheduledNotificationsAsync: async () =>
+        (opts.osIds ?? []).map((identifier) => ({ identifier })),
+      setNotificationChannelAsync: async () => undefined,
+      scheduleNotificationAsync: async () => {
+        const callIndex = calls++;
+        opts.onScheduleStart?.(callIndex);
+        return opts.scheduleNotificationAsync(callIndex);
+      },
+      cancelScheduledNotificationAsync: async (id: string) => {
+        opts.cancelled.push(id);
+      },
+    },
+  } as unknown as FakeReconcileNative;
+}
+
+/** In-memory AsyncStorage patch (same shape as the R5-A5 tests), plus
+ * a log of every setItem with its key — the interleave test tells a
+ * save's write apart from the reconcile's map write-backs by key. */
+function patchAsyncStorageForReconcile(
+  t: { after: (fn: () => void) => void },
+  store: Map<string, string>,
+  setItemLog: Array<{ key: string; seq: number }> | null,
+  seq: { value: number } | null,
+): void {
+  const origGetItem = AsyncStorage.getItem;
+  const origSetItem = AsyncStorage.setItem;
+  const origRemoveItem = AsyncStorage.removeItem;
+  AsyncStorage.getItem = async (key: string) => store.get(key) ?? null;
+  AsyncStorage.setItem = async (key: string, value: string) => {
+    store.set(key, value);
+    if (setItemLog !== null && seq !== null) setItemLog.push({ key, seq: seq.value++ });
+  };
+  AsyncStorage.removeItem = async (key: string) => {
+    store.delete(key);
+  };
+  t.after(() => {
+    AsyncStorage.getItem = origGetItem;
+    AsyncStorage.setItem = origSetItem;
+    AsyncStorage.removeItem = origRemoveItem;
+  });
+}
+
+// R9-W11: a save issued mid-reconcile lands before the reconcile
+// finishes — the pass is chunked, so the shared queue is released
+// between chunks instead of held for the whole loop. The save is
+// issued once the first chunk is provably in flight; its EVENTS_KEY
+// write must land before the final chunk's first bridge call.
+test('a save issued mid-reconcile lands before the reconcile finishes (R9 W11)', async (t) => {
+  const store = new Map<string, string>();
+  // One monotonic sequence shared by storage writes and bridge calls,
+  // so "before" is exact — wall-clock milliseconds could tie.
+  const seq = { value: 0 };
+  const setItemLog: Array<{ key: string; seq: number }> = [];
+  patchAsyncStorageForReconcile(t, store, setItemLog, seq);
+
+  const scheduleStarts: Array<{ callIndex: number; seq: number }> = [];
+  const cancelled: string[] = [];
+  const native = fakeReconcileNative({
+    cancelled,
+    scheduleNotificationAsync: async (callIndex) => {
+      await sleep(20);
+      return `notif-${callIndex}`;
+    },
+    onScheduleStart: (callIndex) => {
+      scheduleStarts.push({ callIndex, seq: seq.value++ });
+    },
+  });
+
+  const now = new Date();
+  const todayIso = toLocalIsoDate(now);
+  const tomorrowIso = addDaysIso(todayIso, 1);
+  const eventCount = RECONCILE_CHUNK_EVENTS + 5; // two chunks
+  const events = Array.from({ length: eventCount }, (_, i) =>
+    makeEvent({ id: `ev-${i}`, date: tomorrowIso }),
+  );
+  const outcomePromise = reconcileAlarmsFresh(() => events, native);
+  // Wait until the first chunk is in flight (bounded — without the
+  // chunked pass there is no bridge call at all, and the test must
+  // still terminate and fail instead of hanging).
+  const deadline = Date.now() + 2000;
+  while (scheduleStarts.length < 3 && Date.now() < deadline) {
+    await sleep(5);
+  }
+  const saved = await saveEvents([makeEvent({ id: 'saved-mid-pass', date: tomorrowIso })]);
+  const outcome = await outcomePromise;
+  assert.equal(saved, true);
+  assert.equal(outcome.status, 'ok');
+  assert.equal(outcome.scheduled, eventCount);
+  const saveWrite = setItemLog.find((entry) => entry.key === EVENTS_KEY);
+  assert.notEqual(saveWrite, undefined, 'the save must have written');
+  const finalChunkFirstCall = scheduleStarts.find(
+    (entry) => entry.callIndex === RECONCILE_CHUNK_EVENTS,
+  );
+  assert.notEqual(
+    finalChunkFirstCall,
+    undefined,
+    'the pass must run a second chunk',
+  );
+  assert.ok(
+    (saveWrite as { seq: number }).seq < (finalChunkFirstCall as { seq: number }).seq,
+    'the save write must land before the final chunk starts',
+  );
+});
+
+// R9-W11: a pass where the bridge fails mid-way reports only the ids
+// that actually landed — never the planned/wanted count.
+test('the outcome counts only landed notifications (R9 W11)', async (t) => {
+  const store = new Map<string, string>();
+  patchAsyncStorageForReconcile(t, store, null, null);
+
+  const landed: string[] = [];
+  const cancelled: string[] = [];
+  let calls = 0;
+  const native = fakeReconcileNative({
+    cancelled,
+    scheduleNotificationAsync: async (callIndex) => {
+      calls += 1;
+      if (callIndex < 2) {
+        const id = `landed-${callIndex}`;
+        landed.push(id);
+        return id;
+      }
+      throw new Error('bridge exploded');
+    },
+  });
+  const now = new Date();
+  const todayIso = toLocalIsoDate(now);
+  const tomorrowIso = addDaysIso(todayIso, 1);
+  const events = [0, 1, 2, 3].map((i) => makeEvent({ id: `ev-${i}`, date: tomorrowIso }));
+  const wanted = planReconciliation(events, now).scheduled;
+  const outcome = await reconcileAlarmsFresh(() => events, native);
+  assert.equal(wanted, 4);
+  assert.equal(outcome.status, 'failed');
+  // Only the ids the bridge actually returned — never the planned 4.
+  assert.equal(outcome.scheduled, landed.length);
+  assert.equal(outcome.scheduled, 2);
+  assert.ok(outcome.scheduled < wanted);
+  // The third call failed, so the fourth event was never attempted.
+  assert.equal(calls, 3);
+  // The landed ids were recorded, so a later cancel can remove them.
+  const map = JSON.parse(store.get(NOTIFICATION_IDS_KEY) as string) as Record<string, string[]>;
+  assert.deepEqual(map, { 'ev-0': ['landed-0'], 'ev-1': ['landed-1'] });
+});
+
+// R9-W11: the outcome's osPendingCount is surfaced — the field a cap
+// decision (T12) will read — so at least one test reads it. The count
+// is the pre-pass OS read-back, not the post-pass total.
+test('osPendingCount has a reader (R9 W11)', async (t) => {
+  const store = new Map<string, string>();
+  patchAsyncStorageForReconcile(t, store, null, null);
+
+  const cancelled: string[] = [];
+  const native = fakeReconcileNative({
+    cancelled,
+    osIds: ['os-1', 'os-2', 'os-3'],
+    scheduleNotificationAsync: async (callIndex) => `notif-${callIndex}`,
+  });
+  const now = new Date();
+  const todayIso = toLocalIsoDate(now);
+  const tomorrowIso = addDaysIso(todayIso, 1);
+  const events = [0, 1].map((i) => makeEvent({ id: `ev-${i}`, date: tomorrowIso }));
+  const outcome = await reconcileAlarmsFresh(() => events, native);
+  assert.equal(outcome.status, 'ok');
+  assert.equal(outcome.scheduled, 2);
+  assert.equal(outcome.osPendingCount, 3);
+  // The three pre-existing OS ids were orphans, so the pass healed them.
+  assert.deepEqual(cancelled.sort(), ['os-1', 'os-2', 'os-3']);
 });
