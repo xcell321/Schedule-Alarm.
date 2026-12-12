@@ -72,3 +72,83 @@ test('loading spinner has a timeout with a retry path', () => {
   assert.match(appSource, /loadTimedOut/);
   assert.match(appSource, /Still loading/);
 });
+
+// W9 (R6): handleUpdate runs on the toggle chain, like the toggles —
+// a toggle and a save in the same moment serialise instead of
+// interleaving two cancel+schedule pairs and orphaning ids.
+test('handleUpdate runs on the toggle chain', () => {
+  const update = extractFunctionBody(appSource, 'const handleUpdate = async (event: ScheduleEvent)');
+  assert.match(
+    update,
+    /toggleChainRef\.current = toggleChainRef\.current\.catch\(\(\) => undefined\)\.then\(async \(\) => \{/,
+  );
+  assert.match(update, /await toggleChainRef\.current\.catch\(\(\) => undefined\)/);
+  // No direct persist/reschedule outside the chain link.
+  const chainIdx = update.indexOf('toggleChainRef.current = toggleChainRef.current');
+  assert.notEqual(chainIdx, -1, 'handleUpdate must append to the toggle chain');
+  assert.ok(
+    update.indexOf('await updateEvent(') > chainIdx,
+    'persist runs inside the chain link',
+  );
+  assert.ok(
+    update.indexOf('reschedule(toSave)') > chainIdx,
+    'reschedule runs inside the chain link',
+  );
+  assert.ok(
+    update.indexOf('await toggleChainRef.current.catch(() => undefined)') > chainIdx,
+    'the chain is awaited before returning',
+  );
+});
+
+// W7 (R6): a save whose scheduling failed must roll back to alarms
+// OFF instead of claiming success — the "Saved" toast is shown only
+// on the non-rollback path, and the failure Alert is shown via the
+// existing outcome report. Both save paths cancel the partial ids.
+test('save path rolls back on failed scheduling instead of claiming success', () => {
+  const saveNew = extractFunctionBody(appSource, 'const handleSaveNew = async (event: ScheduleEvent)');
+  assert.match(saveNew, /shouldRollbackSave\(outcome\)/);
+  assert.match(saveNew, /withAllAlarmsDisabled\(toSave\)/);
+  assert.match(saveNew, /await cancelEventAlarms\(rolledBack\)/);
+  assert.match(saveNew, /reportSchedulingOutcome\(outcome\)/);
+  // The "Saved" toast lives in the else branch — a rolled-back save
+  // never shows it.
+  const elseIdx = saveNew.indexOf('} else {', saveNew.indexOf('shouldRollbackSave(outcome)'));
+  assert.notEqual(elseIdx, -1, 'rollback branch must have an else for the success path');
+  assert.ok(
+    saveNew.indexOf('showSaveNotice') > elseIdx,
+    'the Saved toast is shown only on the non-rollback path',
+  );
+
+  const update = extractFunctionBody(appSource, 'const handleUpdate = async (event: ScheduleEvent)');
+  assert.match(update, /shouldRollbackSave\(outcome\)/);
+  assert.match(update, /withAllAlarmsDisabled\(toSave\)/);
+  assert.match(update, /await cancelEventAlarms\(rolledBack\)/);
+  assert.match(update, /reportSchedulingOutcome\(outcome\)/);
+  // Rollback only applies when a reschedule actually ran — a
+  // title-only edit / record-only past event never rolls back.
+  assert.ok(
+    update.indexOf('shouldRollbackSave(outcome)') > update.indexOf('if (!skipReschedule)'),
+    'rollback is inside the reschedule branch, never the skip path',
+  );
+});
+// they leave behind, guarded by the helper — never persist OFF while
+// leaving scheduled ids ringing.
+test('toggle rollback branches cancel partial ids when the helper says so', () => {
+  const toggleAlarm = extractFunctionBody(appSource, 'const handleToggleAlarm = async (event: ScheduleEvent, alarm: AlarmSetting, next: boolean) => {');
+  assert.match(toggleAlarm, /shouldCancelPartialIds\(outcome, next\)/);
+  assert.match(toggleAlarm, /await cancelEventAlarms\(rolledBack\)/);
+  assert.ok(
+    toggleAlarm.indexOf('await updateEvent(event.id, rolledBack)') <
+      toggleAlarm.indexOf('await cancelEventAlarms(rolledBack)'),
+    'partial ids are cancelled after the rollback persist',
+  );
+
+  const toggleRepeat = extractFunctionBody(appSource, 'const handleToggleRepeat = async (event: ScheduleEvent, next: boolean) => {');
+  assert.match(toggleRepeat, /shouldCancelPartialIds\(outcome, next\)/);
+  assert.match(toggleRepeat, /await cancelEventAlarms\(rolledBack\)/);
+  assert.ok(
+    toggleRepeat.indexOf('await updateEvent(event.id, rolledBack)') <
+      toggleRepeat.indexOf('await cancelEventAlarms(rolledBack)'),
+    'partial ids are cancelled after the rollback persist',
+  );
+});

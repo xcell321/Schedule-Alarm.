@@ -22,7 +22,9 @@ export const colors = {
   chipBg: '#EAF0F6',
   danger: '#B42318',
   white: '#FFFFFF',
-  toggleOff: '#E5E7EB',
+  /** Mid-grey OFF track — the old light grey was 1.24:1 on white
+   * (below the 3:1 non-text minimum); this is 4.83:1 (R6 W13). */
+  toggleOff: '#6B7280',
 } as const;
 
 export const spacing = { xs: 8, sm: 12, md: 16, lg: 24, xl: 32 } as const;
@@ -38,6 +40,9 @@ export const shadow = {
 } as const;
 
 export const WEEKDAYS_SHORT = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'] as const;
+
+/** Full weekday names — the repeat day chips are labelled with these (R6 W12). */
+export const WEEKDAYS_FULL = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'] as const;
 
 /** "HH:MM" minus N minutes, wraps past midnight. Returns "HH:MM". */
 export function subtractMinutes(time: string, minutes: number): string {

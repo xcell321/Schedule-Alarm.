@@ -7,6 +7,7 @@ import {
   nextRepeatState,
   nextToggleState,
   rollbackToggle,
+  shouldCancelPartialIds,
   shouldRollbackToggle,
   toggleOutcomeNeedsAlert,
 } from '../toggleChain';
@@ -143,6 +144,19 @@ test('scheduling failure rolls back a toggle-ON, never a toggle-OFF, and OFF rai
   assert.equal(toggleOutcomeNeedsAlert(true, ok), false);
   assert.equal(toggleOutcomeNeedsAlert(false, denied), false);
   assert.equal(toggleOutcomeNeedsAlert(false, failed), false);
+});
+
+// W6 (R6): a rolled-back toggle-ON leaves partial OS ids behind when
+// the schedule failed part-way — cancel exactly those ids, and only
+// when something was actually scheduled.
+test('partial ids are cancelled only on a failed toggle-ON with scheduled ids', () => {
+  const failedSome: ScheduleOutcome = { status: 'failed', scheduled: 2, skippedPast: 0 };
+  const failedNone: ScheduleOutcome = { status: 'failed', scheduled: 0, skippedPast: 0 };
+  const ok: ScheduleOutcome = { status: 'ok', scheduled: 2, skippedPast: 0 };
+  assert.equal(shouldCancelPartialIds(failedSome, true), true);
+  assert.equal(shouldCancelPartialIds(failedNone, true), false);
+  assert.equal(shouldCancelPartialIds(ok, true), false);
+  assert.equal(shouldCancelPartialIds(failedSome, false), false);
 });
 
 // W33 (C5, pinned here with the chain helpers): a denied toggle-ON

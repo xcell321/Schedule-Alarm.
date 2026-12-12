@@ -120,7 +120,7 @@ export async function sendClockIntent(
   // Availability first: report failure when no Clock app can take the
   // intent instead of claiming success. If the check itself is
   // unsupported and throws, try the send — its rejection still reports false.
-  let available = true;
+  let available: boolean;
   try {
     available = await sender.canOpenURL(SET_ALARM_CHECK_URL);
   } catch {

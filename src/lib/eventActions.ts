@@ -4,6 +4,7 @@
 // here so it is unit-testable; App wires in the real storage and
 // notification calls.
 
+import type { ScheduleOutcome } from './notifications';
 import type { ScheduleEvent } from './types';
 
 export type DeleteDeps = {
@@ -36,4 +37,13 @@ export async function deleteEventThenCancel(
  */
 export function resolveSeedSave(seeds: ScheduleEvent[], saved: boolean): ScheduleEvent[] | null {
   return saved ? seeds : null;
+}
+
+/**
+ * Rollback rule (R6 W7): a save whose scheduling failed or was denied
+ * did not set the alarm — the saved event must roll back to alarms
+ * OFF instead of claiming success. A clean schedule keeps the alarms.
+ */
+export function shouldRollbackSave(outcome: ScheduleOutcome): boolean {
+  return outcome.status === 'failed' || outcome.status === 'denied';
 }

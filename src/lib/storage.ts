@@ -181,8 +181,11 @@ export function loadErrorCopy(status: 'corrupt' | 'error'): { title: string; mes
  * inside `runExclusive`, so two concurrent read-modify-write calls
  * cannot interleave and lose one another's data. One promise chain,
  * FIFO. A failed step never poisons the chain — the next write still
- * runs — and a hung step is rejected by the watchdog below (S46)
- * instead of stalling later writes forever.
+ * runs — and a hung step is rejected for its caller by the watchdog
+ * below (S46), but the chain itself waits for the step to settle
+ * (R6 W3, order over liveness): a late-landing write can never
+ * clobber a newer one, at the cost that a never-settling write stalls
+ * later writes until it settles.
  */
 let writeQueue: Promise<unknown> = Promise.resolve();
 
@@ -196,7 +199,8 @@ export function runExclusive<T>(fn: () => Promise<T>): Promise<T> {
   const timed = new Promise<T>((resolve, reject) => {
     const timer = setTimeout(() => {
       // S46 + S39: a hung step is logged (dev only — never in a
-      // release build) and rejected; the queue moves on below.
+      // release build) and rejected for the caller; the queue does
+      // NOT move on — it waits for the step to settle (R6 W3).
       if (process.env.NODE_ENV !== 'production') {
         console.warn(
           `[storage] write queue step timed out after ${WRITE_QUEUE_TIMEOUT_MS}ms`,
@@ -215,12 +219,12 @@ export function runExclusive<T>(fn: () => Promise<T>): Promise<T> {
       },
     );
   });
-  // The chain advances when the step settles OR the watchdog fires —
-  // a hung step must not stall later writes forever. (A step that
-  // eventually finishes after its timeout may still land its write
-  // late; that is the watchdog's trade-off for liveness, and the
-  // caller still sees the timeout rejection.)
-  writeQueue = timed.then(
+  // R6 W3 (locked trade-off: order over liveness): the chain advances
+  // ONLY when the step settles — never when the watchdog fires. A step
+  // that resolves late still lands before any later write, so it can
+  // never clobber a newer write; a step that never settles stalls
+  // later writes until it settles (or the app restarts).
+  writeQueue = step.then(
     () => undefined,
     () => undefined,
   );

@@ -3,7 +3,7 @@
  * on screen. Returns the last path segment, URL-decoded, or a plain
  * fallback when the URI carries no name (e.g. a bare `file:///`). */
 export function fileNameFromUri(uri: string): string {
-  let decoded = uri;
+  let decoded: string;
   try {
     decoded = decodeURIComponent(uri);
   } catch {

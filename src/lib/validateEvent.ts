@@ -5,6 +5,7 @@
 
 import type { AlarmSetting, ScheduleEvent } from './types';
 import { RINGTONES } from './types';
+import { addDaysIso, toLocalIsoDate } from './dates';
 
 const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 const TIME_PATTERN = /^\d{2}:\d{2}$/;
@@ -48,6 +49,56 @@ export function isValidTimeString(s: string): boolean {
 function minutesOf(time: string): number {
   const [hour, minute] = time.split(':').map(Number);
   return hour * MINUTES_PER_HOUR + minute;
+}
+
+/**
+ * True when `endTime` wraps past midnight to the day after `date`
+ * (R6 W8): derived from the edited times on every save, never carried
+ * from the original event. Strictly less — equal times are NOT a wrap;
+ * the validator still refuses them as a zero-length event.
+ */
+export function deriveEndTimeNextDay(startTime: string, endTime: string): boolean {
+  return minutesOf(endTime) < minutesOf(startTime);
+}
+
+/** Weekday (0 = Sunday) of a `YYYY-MM-DD` date. */
+function weekdayOf(dateIso: string): number {
+  const [year, month, day] = dateIso.split('-').map(Number);
+  return new Date(year, month - 1, day).getDay();
+}
+
+/** The `date + startTime` instant of one occurrence date. */
+function occurrenceStart(dateIso: string, startTime: string): Date {
+  const [year, month, day] = dateIso.split('-').map(Number);
+  const [hour, minute] = startTime.split(':').map(Number);
+  return new Date(year, month - 1, day, hour, minute, 0, 0);
+}
+
+/**
+ * True when the event has at least one occurrence whose start is still
+ * in the future (R6 W1): a repeating event whose start time today
+ * already passed is NOT past while a later repeat day is still ahead.
+ * Scans occurrence dates from `max(event.date, today)` forward 7 days
+ * — any repeat weekday recurs within 7 days. A non-repeating event
+ * has only its own date as an occurrence.
+ */
+export function hasFutureOccurrence(
+  input: { date: string; startTime: string; repeatWeekdays?: number[] },
+  now?: Date,
+): boolean {
+  const reference = now ?? new Date();
+  const repeating = input.repeatWeekdays !== undefined && input.repeatWeekdays.length > 0;
+  if (!repeating) {
+    return occurrenceStart(input.date, input.startTime).getTime() > reference.getTime();
+  }
+  const todayIso = toLocalIsoDate(reference);
+  const firstIso = input.date > todayIso ? input.date : todayIso;
+  for (let i = 0; i < 7; i++) {
+    const candidate = addDaysIso(firstIso, i);
+    if (!input.repeatWeekdays!.includes(weekdayOf(candidate))) continue;
+    if (occurrenceStart(candidate, input.startTime).getTime() > reference.getTime()) return true;
+  }
+  return false;
 }
 
 /** The date/time fields of an event — the parts a title-only edit
@@ -147,10 +198,15 @@ export function validateEventInput(
     const dateTimeUnchanged = opts?.original ? isDateTimeUnchanged(opts.original, input) : false;
     if (!dateTimeUnchanged) {
       const now = opts?.now ?? new Date();
-      const [year, month, day] = input.date.split('-').map(Number);
-      const [hour, minute] = input.startTime.split(':').map(Number);
-      const start = new Date(year, month - 1, day, hour, minute, 0, 0);
-      if (start.getTime() < now.getTime()) {
+      // R6 W1: the event is past only when it has NO future occurrence
+      // — a repeating event whose next repeat day is ahead is allowed
+      // even when today's start time already passed.
+      if (
+        !hasFutureOccurrence(
+          { date: input.date, startTime: input.startTime, repeatWeekdays: input.repeatWeekdays },
+          now,
+        )
+      ) {
         errors.push('This event already passed — pick a future date or time.');
       }
     }

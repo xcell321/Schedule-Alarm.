@@ -1,8 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { dirname, join } from 'node:path';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { NOTIFICATION_IDS_KEY, createCachedLoader, findOrphanIds, getOsScheduledNotificationIds, getSnoozeId, parseIdMap, planOneEvent, planReconciliation, readIdMap, reconcileIsDirty, recordSnoozeId, reportedPartialCount, rescheduleEventAlarms, sanitizeIdMap, scheduleSnooze, schedulingOutcomeCopy, summarisePartialFailure, summariseScheduling, unrecordedPartialCount, withPartialEventIds } from '../notifications';
-import { computeAlarmTimes } from '../alarmTimes';
+import { NOTIFICATION_IDS_KEY, createCachedLoader, findOrphanIds, getOsScheduledNotificationIds, getSnoozeId, parseIdMap, planOneEvent, planReconciliation, readIdMap, reconcileIsDirty, recordSnoozeId, reportedPartialCount, rescheduleEventAlarms, sanitizeIdMap, scheduleSnooze, schedulingOutcomeCopy, shouldCancelAllOnUnreadableMap, summarisePartialFailure, summariseScheduling, unrecordedPartialCount, withPartialEventIds } from '../notifications';
+import { computeAlarmTimes, isPastEvent } from '../alarmTimes';
 import { runExclusive } from '../storage';
 import { addDaysIso, toLocalIsoDate } from '../dates';
 import { newAlarm } from '../types';
@@ -140,11 +143,13 @@ test('planReconciliation counts a future alarm as wanted and scheduled', () => {
 });
 
 // B2/B3 (pure reconcile-plan): the same alarm after its time is wanted
-// but skipped-past, not scheduled.
+// but skipped-past, not scheduled. R6-W2: its ring time already passed
+// and nothing will ring, so under the locked rule it also counts as a
+// past event — agreeing with `isPastEvent` on this case.
 test('planReconciliation counts a past alarm as skipped-past, not scheduled', () => {
   const now = new Date(2026, 11, 11, 7, 0);
   const plan = planReconciliation([makeEvent()], now);
-  assert.deepEqual(plan, { wanted: 1, scheduled: 0, skippedPast: 1, pastEvents: 0 });
+  assert.deepEqual(plan, { wanted: 1, scheduled: 0, skippedPast: 1, pastEvents: 1 });
 });
 
 // R4-W3: a wholly past one-off event counts as 1 pastEvent — the plan
@@ -175,6 +180,66 @@ test('planReconciliation wants nothing from a wholly past one-off event', () => 
   const now = new Date(2026, 11, 11, 7, 0);
   const plan = planReconciliation([makeEvent({ date: '2026-12-10' })], now);
   assert.deepEqual(plan, { wanted: 0, scheduled: 0, skippedPast: 0, pastEvents: 1 });
+});
+
+// R6-W2 (T1): a same-day wholly-past event — start 1 h before `now`,
+// alarms 2 h and 30 min before start, so both ring times already
+// passed — counts as past again. All dates/times are computed relative
+// to the injected `now`, never a fixed calendar date.
+/** Local HH:MM for a Date, for building start times relative to `now`. */
+function hhmm(date: Date): string {
+  return `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`;
+}
+
+/** `now` fixed at 11:00 local today, so a 10:00 start is 1 h in the past. */
+function midMorningNow(): Date {
+  const now = new Date();
+  now.setHours(11, 0, 0, 0);
+  return now;
+}
+
+/** One-off event today, start 1 h before `now`, alarms 2 h + 30 min before start. */
+function whollyPastTodayEvent(now: Date): ScheduleEvent {
+  const start = new Date(now.getTime() - 60 * 60 * 1000);
+  return makeEvent({
+    date: toLocalIsoDate(now),
+    startTime: hhmm(start),
+    endTime: hhmm(new Date(start.getTime() + 60 * 60 * 1000)),
+    alarms: [newAlarm(120), newAlarm(30)],
+  });
+}
+
+test('R6-W2: same-day wholly-past event counts as past', () => {
+  const now = midMorningNow();
+  const event = whollyPastTodayEvent(now);
+  assert.deepEqual(planOneEvent(event, now), { wanted: 2, scheduled: 0, pastEvent: true });
+  const plan = planReconciliation([event], now);
+  assert.equal(plan.pastEvents, 1);
+  assert.equal(plan.skippedPast, 2);
+});
+
+test('R6-W2: isPastEvent agrees with planOneEvent on the wholly-past event', () => {
+  const now = midMorningNow();
+  assert.equal(isPastEvent(whollyPastTodayEvent(now), now), true);
+});
+
+test('R6-W2: future event tomorrow is not past', () => {
+  const now = midMorningNow();
+  const start = new Date(now.getTime() - 60 * 60 * 1000);
+  const event = makeEvent({
+    date: addDaysIso(toLocalIsoDate(now), 1),
+    startTime: hhmm(start),
+    endTime: hhmm(new Date(start.getTime() + 60 * 60 * 1000)),
+    alarms: [newAlarm(120), newAlarm(30)],
+  });
+  assert.equal(planOneEvent(event, now).pastEvent, false);
+});
+
+test('R6-W2: wholly-past event with all alarms disabled is not past', () => {
+  const now = midMorningNow();
+  const event = whollyPastTodayEvent(now);
+  event.alarms = event.alarms.map((alarm) => ({ ...alarm, enabled: false }));
+  assert.equal(planOneEvent(event, now).pastEvent, false);
 });
 
 // B1/B2 (pure reconcile-plan): a repeating event expands into the whole
@@ -483,7 +548,7 @@ test('unparseable id-map does not strand live alarms', async (t) => {
   store.set(NOTIFICATION_IDS_KEY, 'not json{');
   const origGetItem = AsyncStorage.getItem;
   const origSetItem = AsyncStorage.setItem;
-  let setItemCalls: Array<[string, string]> = [];
+  const setItemCalls: Array<[string, string]> = [];
   AsyncStorage.getItem = async (key: string) => store.get(key) ?? null;
   AsyncStorage.setItem = async (key: string, value: string) => {
     setItemCalls.push([key, value]);
@@ -710,4 +775,76 @@ test('snooze ids are recorded and readable for later cancellation (S41)', async 
   assert.equal(await recordSnoozeId('ev-1', 'notif-2'), true);
   assert.equal(await getSnoozeId('ev-1'), 'notif-2');
   assert.equal(await getSnoozeId('ev-2'), null);
+});
+
+// ---------------------------------------------------------------------------
+// R6-W4 (T2)
+// ---------------------------------------------------------------------------
+
+const notificationsPath = join(dirname(fileURLToPath(import.meta.url)), '..', 'notifications.ts');
+const notificationsSource = readFileSync(notificationsPath, 'utf8');
+
+/** Returns the `{ ... }` body of the function starting at `marker`,
+ * by brace-matching from its opening brace (same style as the
+ * appBehavior suite's wiring pins). */
+function extractFunctionBody(source: string, marker: string): string {
+  const start = source.indexOf(marker);
+  assert.notEqual(start, -1, `marker not found: ${marker}`);
+  const open = source.indexOf('{', start);
+  let depth = 0;
+  for (let i = open; i < source.length; i++) {
+    if (source[i] === '{') depth += 1;
+    if (source[i] === '}') {
+      depth -= 1;
+      if (depth === 0) return source.slice(open, i + 1);
+    }
+  }
+  throw new Error(`unbalanced braces after ${marker}`);
+}
+
+// R6-W4: the partial-id record on a mid-loop throw must happen inside
+// the same runExclusive callback as the main loop — the old outer-catch
+// record raced a reconcile heal that could cancel the fresh ids as
+// orphans first. The catch outside the queue entry records nothing;
+// the callback records the ids itself with the raw writeIdMap (the
+// queueing record helper would nest runExclusive and deadlock).
+test('R6-W4: partial ids are recorded inside the queue entry, not the outer catch', () => {
+  const fn = extractFunctionBody(
+    notificationsSource,
+    'async function scheduleWithOptionalCancel(',
+  );
+  const queueStart = fn.indexOf('await runExclusive(async () => {');
+  assert.notEqual(queueStart, -1, 'runExclusive callback not found');
+  const queueBody = extractFunctionBody(fn.slice(queueStart), 'await runExclusive(async () => {');
+  // The callback records the in-flight ids itself on failure.
+  assert.match(queueBody, /catch/);
+  assert.match(queueBody, /map\[event\.id\] = ids/);
+  assert.match(queueBody, /await writeIdMap\(map\)/);
+  // ...and never via the queueing record helper (nested runExclusive).
+  assert.doesNotMatch(queueBody, /await recordEventIds\(/);
+  // Everything outside the queue entry — including the outer catch —
+  // contains no record call at all.
+  const outside = fn.replace(queueBody, '');
+  assert.doesNotMatch(outside, /await recordEventIds\(/);
+});
+
+// ---------------------------------------------------------------------------
+// R6-W5 (T3)
+// ---------------------------------------------------------------------------
+
+// R6-W5: the unreadable-map heal scope is pinned by policy — a
+// single-event path must NOT cancel all OS alarms (only reconcile,
+// which owns all events and can rebuild them, heals that way).
+test('R6-W5: single-event paths do not cancel all alarms on an unreadable map', () => {
+  assert.equal(shouldCancelAllOnUnreadableMap('single-event'), false);
+  assert.equal(shouldCancelAllOnUnreadableMap('reconcile'), true);
+});
+
+// R6-W5: a schedule failure on an unreadable map carries the flag
+// through the partial-failure outcome, so the caller can say why.
+test('R6-W5: partial failure carries idMapUnreadable', () => {
+  assert.deepEqual(
+    summarisePartialFailure({ granted: true, scheduled: 0, skippedPast: 0, idMapUnreadable: true }),
+    { status: 'failed', scheduled: 0, skippedPast: 0, idMapUnreadable: true },
+  );
 });

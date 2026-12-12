@@ -5,7 +5,7 @@ import * as Notifications from 'expo-notifications';
 import type { AlarmSetting, ScheduleEvent } from './src/lib/types';
 import { withAllAlarmsDisabled } from './src/lib/types';
 import { addEvent, deleteEvent, loadEvents, loadErrorCopy, saveEvents, updateEvent } from './src/lib/storage';
-import { createToggleGuard, nextRepeatState, nextToggleState, rollbackToggle, shouldRollbackToggle, toggleOutcomeNeedsAlert } from './src/lib/toggleChain';
+import { createToggleGuard, nextRepeatState, nextToggleState, rollbackToggle, shouldCancelPartialIds, shouldRollbackToggle, toggleOutcomeNeedsAlert } from './src/lib/toggleChain';
 import {
   cancelEventAlarms,
   reconcileAlarms,
@@ -14,7 +14,7 @@ import {
   schedulingOutcomeCopy,
   type ScheduleOutcome,
 } from './src/lib/notifications';
-import { deleteEventThenCancel, resolveSeedSave } from './src/lib/eventActions';
+import { deleteEventThenCancel, resolveSeedSave, shouldRollbackSave } from './src/lib/eventActions';
 import { loadLastOutcome } from './src/lib/outcomeLog';
 import { isDateTimeUnchanged } from './src/lib/validateEvent';
 import { isAlarmTimePast, isEventStartFuture, isPastEvent } from './src/lib/alarmTimes';
@@ -304,9 +304,23 @@ export default function App() {
       // lazily, once per session, never on cold start.
       if (toSave.alarms.some((a) => a.enabled)) await ensureAlarmPermission();
       const outcome = await reschedule(toSave);
-      reportSchedulingOutcome(outcome);
+      if (shouldRollbackSave(outcome)) {
+        // W7: the alarm is not actually set — persist alarms OFF and
+        // cancel any partial ids, show the failure Alert via the
+        // outcome report, and show no "Saved" toast. The event is
+        // saved with alarms OFF; Detail stays the retry path (R3-W16).
+        const rolledBack = withAllAlarmsDisabled(toSave);
+        await updateEvent(rolledBack.id, rolledBack);
+        setEventsLatest((prev) => prev.map((e) => (e.id === rolledBack.id ? rolledBack : e)));
+        await cancelEventAlarms(rolledBack);
+        reportSchedulingOutcome(outcome);
+      } else {
+        reportSchedulingOutcome(outcome);
+        showSaveNotice(`Saved “${toSave.title}”`);
+      }
+    } else {
+      showSaveNotice(`Saved “${toSave.title}”`);
     }
-    showSaveNotice(`Saved “${toSave.title}”`);
     setScreen({ name: 'detail', eventId: toSave.id });
     return true;
   };
@@ -315,35 +329,53 @@ export default function App() {
    * A past event is refused (nothing saved) — move its date/time to the
    * future first, or delete it. Two exceptions (S26/S27): a title-only
    * edit of a past event saves without rescheduling, and a future-start
-   * event whose ring times all passed saves as a record, alarms off. */
+   * event whose ring times all passed saves as a record, alarms off.
+   * W9: the body runs on the toggle chain, like the toggles — a toggle
+   * and a save in the same moment serialise instead of interleaving
+   * two cancel+schedule pairs and orphaning ids. */
   const handleUpdate = async (event: ScheduleEvent): Promise<boolean> => {
-    const original = eventsRef.current.find((e) => e.id === event.id);
-    const dateTimeUnchanged = original !== undefined && isDateTimeUnchanged(original, event);
-    let toSave = event;
-    let skipReschedule = false;
-    if (isPastEvent(event)) {
-      if (dateTimeUnchanged) {
-        // Title-only edit of a past event: save it, do not reschedule —
-        // there is nothing left to ring, and the edit must not be refused.
-        skipReschedule = true;
-      } else if (isEventStartFuture(event)) {
-        toSave = withAllAlarmsDisabled(event);
-        skipReschedule = true;
-      } else {
-        Alert.alert('This event already passed — pick a future date or time.');
-        return false;
+    let result = false;
+    toggleChainRef.current = toggleChainRef.current.catch(() => undefined).then(async () => {
+      const original = eventsRef.current.find((e) => e.id === event.id);
+      const dateTimeUnchanged = original !== undefined && isDateTimeUnchanged(original, event);
+      let toSave = event;
+      let skipReschedule = false;
+      if (isPastEvent(event)) {
+        if (dateTimeUnchanged) {
+          // Title-only edit of a past event: save it, do not reschedule —
+          // there is nothing left to ring, and the edit must not be refused.
+          skipReschedule = true;
+        } else if (isEventStartFuture(event)) {
+          toSave = withAllAlarmsDisabled(event);
+          skipReschedule = true;
+        } else {
+          Alert.alert('This event already passed — pick a future date or time.');
+          return;
+        }
       }
-    }
-    const saved = await updateEvent(toSave.id, toSave);
-    if (!saved) {
-      Alert.alert("Couldn't save", "Couldn't save — try again.");
-      return false;
-    }
-    setEventsLatest((prev) => prev.map((e) => (e.id === toSave.id ? toSave : e)));
-    if (!skipReschedule) {
-      reportSchedulingOutcome(await reschedule(toSave));
-    }
-    return true;
+      const saved = await updateEvent(toSave.id, toSave);
+      if (!saved) {
+        Alert.alert("Couldn't save", "Couldn't save — try again.");
+        return;
+      }
+      setEventsLatest((prev) => prev.map((e) => (e.id === toSave.id ? toSave : e)));
+      if (!skipReschedule) {
+        const outcome = await reschedule(toSave);
+        if (shouldRollbackSave(outcome)) {
+          // W7: same rollback as a new save — alarms OFF, partial ids
+          // cancelled, failure Alert shown via the outcome report. The
+          // event itself saved, so this still returns true.
+          const rolledBack = withAllAlarmsDisabled(toSave);
+          await updateEvent(rolledBack.id, rolledBack);
+          setEventsLatest((prev) => prev.map((e) => (e.id === rolledBack.id ? rolledBack : e)));
+          await cancelEventAlarms(rolledBack);
+        }
+        reportSchedulingOutcome(outcome);
+      }
+      result = true;
+    });
+    await toggleChainRef.current.catch(() => undefined);
+    return result;
   };
 
   /** W30: the event is deleted from storage first; its alarms are
@@ -405,6 +437,13 @@ export default function App() {
             prev.map((e) => (e.id === event.id ? rollbackToggle(e, alarm.id, alarm.enabled) : e)),
           );
           await updateEvent(event.id, rolledBack);
+          // W6: a failed schedule that got some ids in leaves them
+          // ringing — cancel them now, so the OFF state in storage and
+          // the OS agree. The next-foreground reconcile stays as the
+          // backstop only.
+          if (shouldCancelPartialIds(outcome, next)) {
+            await cancelEventAlarms(rolledBack);
+          }
         }
         // S65: turning an alarm OFF never raises an alert.
         reportSchedulingOutcome(outcome, { silent: !toggleOutcomeNeedsAlert(next, outcome) });
@@ -456,6 +495,11 @@ export default function App() {
             prev.map((e) => (e.id === event.id ? { ...e, repeatWeekdays: event.repeatWeekdays } : e)),
           );
           await updateEvent(event.id, rolledBack);
+          // W6: same as the alarm toggle — cancel any partial ids the
+          // failed schedule left ringing.
+          if (shouldCancelPartialIds(outcome, next)) {
+            await cancelEventAlarms(rolledBack);
+          }
         }
         reportSchedulingOutcome(outcome, { silent: !toggleOutcomeNeedsAlert(next, outcome) });
       } finally {

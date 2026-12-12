@@ -9,7 +9,6 @@ import {
   loadEvents,
   parseStoredEvents,
   prunePastOneOffEvents,
-  runExclusive,
   updateEvent,
   WRITE_QUEUE_TIMEOUT_MS,
 } from '../storage';
@@ -94,6 +93,7 @@ test('parseStoredEvents drops a row missing alarms and counts it', () => {
   assert.equal(result.status, 'ok');
   assert.deepEqual(result.events, [valid]);
   assert.equal(result.droppedCount, 1);
+  assert.ok(Array.isArray(_dropped), 'the stripped key was the alarms array');
 });
 
 // B4: a row with an impossible calendar date is dropped the same way.
@@ -463,13 +463,56 @@ test('updateEvent can still update a wholly-past event (title-only edit path)', 
   assert.equal(stored.events.length, 0); // still pruned from the display list
 });
 
-test('a hung write does not stall later writes forever (S46)', async () => {
+// R6 W3: the watchdog rejects the caller but no longer advances the
+// queue — a write whose step resolves late (~6 s, past the 5 s
+// watchdog) must land BEFORE the newer write queued behind it, never
+// after it. The first caller still rejects at ~5 s; the second write
+// resolves once the first lands; the read returns the second write's
+// value (no clobber).
+test('a late-landing write does not clobber a newer write queued behind it (R6 W3)', async (t) => {
   const started = Date.now();
-  const hung = runExclusive(() => new Promise<never>(() => {}));
-  await assert.rejects(hung, /timed out/i);
+  // Only the first setItem is slow (~6 s, past the watchdog); later
+  // ones are immediate — this models a hung bridge that eventually
+  // lands. The store is seeded empty; the monkey-patch is the suite's
+  // existing AsyncStorage patch, with the delay added.
+  const slowMs = WRITE_QUEUE_TIMEOUT_MS + 1000;
+  const store = new Map<string, string>();
+  store.set(EVENTS_KEY, JSON.stringify([]));
+  const origGetItem = AsyncStorage.getItem;
+  const origSetItem = AsyncStorage.setItem;
+  let setItemCalls = 0;
+  AsyncStorage.getItem = async (key: string) => store.get(key) ?? null;
+  AsyncStorage.setItem = async (key: string, value: string) => {
+    setItemCalls += 1;
+    if (setItemCalls === 1) {
+      await new Promise((resolve) => setTimeout(resolve, slowMs));
+    }
+    store.set(key, value);
+  };
+  t.after(() => {
+    AsyncStorage.getItem = origGetItem;
+    AsyncStorage.setItem = origSetItem;
+  });
+
+  const first = addEvent(relativeEvent('first', 2));
+  // The first caller is rejected by the watchdog at ~5 s...
+  await assert.rejects(first, /timed out/i);
   const elapsed = Date.now() - started;
   assert.ok(elapsed >= WRITE_QUEUE_TIMEOUT_MS, `watchdog fired too early: ${elapsed}ms`);
   assert.ok(elapsed < WRITE_QUEUE_TIMEOUT_MS + 5000, `watchdog fired too late: ${elapsed}ms`);
-  // The queue continues: a write after the hung one still runs.
-  assert.equal(await runExclusive(async () => 'after'), 'after');
+  // ...but its step is still in flight, so the second write queues
+  // behind it and only runs once the first lands (~6 s).
+  assert.equal(await addEvent(relativeEvent('second', 2)), true);
+  // Read only once the first step has had time to land — otherwise
+  // the read races the late write and the clobber is invisible.
+  const untilFirstLands = started + slowMs + 500 - Date.now();
+  if (untilFirstLands > 0) {
+    await new Promise((resolve) => setTimeout(resolve, untilFirstLands));
+  }
+  const loaded = await loadEvents();
+  assert.equal(loaded.status, 'ok');
+  assert.deepEqual(
+    loaded.events.map((e) => e.id).sort(),
+    ['first', 'second'],
+  );
 });

@@ -1,6 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  deriveEndTimeNextDay,
+  fieldErrors,
+  hasFutureOccurrence,
   isDateTimeUnchanged,
   isValidDateString,
   isValidTimeString,
@@ -9,6 +12,7 @@ import {
 } from '../validateEvent';
 import { isEventStartFuture, isPastEvent } from '../alarmTimes';
 import { addDaysIso, toLocalIsoDate } from '../dates';
+import { hhmm } from '../../theme';
 import { newAlarm, withAllAlarmsDisabled } from '../types';
 import type { ScheduleEvent } from '../types';
 
@@ -345,4 +349,180 @@ test('validateEventInput rejects bad repeat days and over-long titles/locations 
   const badTone = validateEventInput({ ...base, alarms: [{ ...newAlarm(120), ringtoneId: 'no-such-tone' }] });
   assert.ok(badTone.length > 0);
   assert.deepEqual(validateEventInput({ ...base, alarms: [newAlarm(120)] }), []);
+});
+
+// ---------------------------------------------------------------------------
+// R6 W1: the past-date check allows recurring events whose next
+// occurrence is future.
+// ---------------------------------------------------------------------------
+
+// R6 W1 (a): live repro — a repeating event whose start time today
+// already passed, with a repeat weekday 2 days ahead, is NOT refused.
+test('R6 W1: repeating event with a future occurrence is not refused', () => {
+  const now = new Date();
+  const todayIso = toLocalIsoDate(now);
+  const start = new Date(now.getTime() - 90 * 60 * 1000); // 1.5 h ago
+  const futureDay = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 2).getDay();
+  const input = {
+    title: 'Morning Class',
+    date: todayIso,
+    startTime: hhmm(start),
+    endTime: hhmm(new Date(now.getTime() + 60 * 60 * 1000)),
+    repeatWeekdays: [futureDay],
+  };
+  assert.equal(hasFutureOccurrence(input, now), true);
+  assert.equal(fieldErrors(input, { now }).date, undefined);
+});
+
+// R6 W1 (b): edit case — stored start date 10 days ago, start time
+// moved 30 min, repeat days include a future weekday → no refusal.
+test('R6 W1: edit of a stored repeating event with a future occurrence is not refused', () => {
+  const now = new Date();
+  const todayIso = toLocalIsoDate(now);
+  const storedIso = addDaysIso(todayIso, -10);
+  const futureDay = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 2).getDay();
+  const original = { date: storedIso, startTime: '08:00', endTime: '10:00' };
+  const errors = fieldErrors(
+    {
+      title: 'Morning Class',
+      date: storedIso,
+      startTime: '08:30',
+      endTime: '10:00',
+      repeatWeekdays: [futureDay],
+    },
+    { now, original },
+  );
+  assert.equal(errors.date, undefined);
+});
+
+// R6 W1 (c): a non-repeating event whose start already passed is
+// still refused, with the same message as before.
+test('R6 W1: non-repeating event with a past start is still refused', () => {
+  const now = new Date();
+  const todayIso = toLocalIsoDate(now);
+  const start = new Date(now.getTime() - 60 * 60 * 1000); // 1 h ago
+  const input = {
+    title: 'Morning Class',
+    date: todayIso,
+    startTime: hhmm(start),
+    endTime: hhmm(new Date(now.getTime() + 60 * 60 * 1000)),
+  };
+  assert.equal(hasFutureOccurrence(input, now), false);
+  assert.equal(
+    fieldErrors(input, { now }).date,
+    'This event already passed — pick a future date or time.',
+  );
+});
+
+// R6 W1 (d): repeat days all in the past this week recur next week,
+// so the event still has a future occurrence.
+test('R6 W1: repeat days in the past this week still recur next week', () => {
+  const now = new Date();
+  const todayIso = toLocalIsoDate(now);
+  const start = new Date(now.getTime() - 90 * 60 * 1000); // 1.5 h ago
+  // The weekday 2 days ago recurs 5 days from now — inside the scan.
+  const pastDay = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 2).getDay();
+  const input = {
+    title: 'Morning Class',
+    date: todayIso,
+    startTime: hhmm(start),
+    endTime: hhmm(new Date(now.getTime() + 60 * 60 * 1000)),
+    repeatWeekdays: [pastDay],
+  };
+  assert.equal(hasFutureOccurrence(input, now), true);
+  assert.equal(fieldErrors(input, { now }).date, undefined);
+});
+
+// R6 W1 (e): agreement — a repeating event with an enabled alarm that
+// validation allows is also not `isPastEvent`, including the
+// large-offset case (00:30 start, 2 h offset → ring 22:30 the day
+// before the occurrence).
+test('R6 W1: an allowed repeating event with an enabled alarm is not past', () => {
+  const now = new Date();
+  const todayIso = toLocalIsoDate(now);
+  const start = new Date(now.getTime() - 90 * 60 * 1000); // 1.5 h ago
+  const futureDay = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 2).getDay();
+  const event: ScheduleEvent = {
+    id: 'test-event',
+    title: 'Morning Class',
+    date: todayIso,
+    startTime: hhmm(start),
+    endTime: hhmm(new Date(now.getTime() + 60 * 60 * 1000)),
+    location: '',
+    repeatWeekdays: [futureDay],
+    alarms: [{ ...newAlarm(120), enabled: true }],
+    createdAt: new Date().toISOString(),
+  };
+  assert.equal(fieldErrors(event, { now }).date, undefined);
+  assert.equal(isPastEvent(event, now), false);
+
+  const lateNight: ScheduleEvent = {
+    ...event,
+    startTime: '00:30',
+    endTime: '01:30',
+  };
+  assert.equal(fieldErrors(lateNight, { now }).date, undefined);
+  assert.equal(isPastEvent(lateNight, now), false);
+});
+
+// R6 W1 (f): a title-only edit of a past event is still allowed via
+// the existing exemption.
+test('R6 W1: title-only edit of a past event is still allowed', () => {
+  const now = new Date();
+  const yesterday = addDaysIso(toLocalIsoDate(now), -1);
+  const original = { date: yesterday, startTime: '08:00', endTime: '10:00' };
+  const errors = fieldErrors(
+    { title: 'Morning Class (renamed)', date: yesterday, startTime: '08:00', endTime: '10:00' },
+    { now, original },
+  );
+  assert.equal(errors.date, undefined);
+});
+
+// ---------------------------------------------------------------------------
+// R6 W8: `endTimeNextDay` is derived from the edited times, never
+// carried from the original event.
+// ---------------------------------------------------------------------------
+
+test('R6 W8: deriveEndTimeNextDay is true when the end wraps past midnight', () => {
+  assert.equal(deriveEndTimeNextDay('08:00', '00:30'), true);
+  assert.equal(deriveEndTimeNextDay('23:30', '00:30'), true);
+});
+
+test('R6 W8: deriveEndTimeNextDay is false for a same-day end', () => {
+  assert.equal(deriveEndTimeNextDay('08:00', '09:00'), false);
+});
+
+test('R6 W8: deriveEndTimeNextDay is false for equal times — not a wrap', () => {
+  assert.equal(deriveEndTimeNextDay('08:00', '08:00'), false);
+});
+
+test('R6 W8: an 08:00–00:30 edit validates with the derived flag', () => {
+  const errors = fieldErrors({
+    title: 'Night Class',
+    date: futureIso(3),
+    startTime: '08:00',
+    endTime: '00:30',
+    endTimeNextDay: deriveEndTimeNextDay('08:00', '00:30'),
+  });
+  assert.deepEqual(errors, {});
+});
+
+test('R6 W8: title-only edit of a stored late-night event still passes the exemption', () => {
+  const now = new Date();
+  const yesterday = addDaysIso(toLocalIsoDate(now), -1);
+  const original = { date: yesterday, startTime: '23:30', endTime: '00:30', endTimeNextDay: true };
+  // The derived flag equals the stored flag, so the date/time are
+  // unchanged and the past-date rule is skipped.
+  assert.equal(deriveEndTimeNextDay('23:30', '00:30'), true);
+  const errors = fieldErrors(
+    {
+      title: 'Night Class (renamed)',
+      date: yesterday,
+      startTime: '23:30',
+      endTime: '00:30',
+      endTimeNextDay: deriveEndTimeNextDay('23:30', '00:30'),
+    },
+    { now, original },
+  );
+  assert.equal(errors.date, undefined);
 });
