@@ -25,6 +25,9 @@ const WEEKDAY_WORD_RE = new RegExp(
 
 // "Room 204", "Room 12B", "Room 204-205"
 const ROOM_RE = /\broom\s+\d+[a-z]?(?:\s*-\s*\d+[a-z]?)?\b/i;
+// Table rooms from a class schedule photo: "CL 3" (computer lab) and
+// "404 - NB" (numbered room, NB building). Only these two shapes.
+const TABLE_ROOM_RE = /\b(?:CL\s*\d+|\d{3}\s*-\s*NB)\b/i;
 // Standalone place names, only when they end the line (so "Lab" in a
 // title like "IAS 301 — Lab" is not stolen as a location).
 const PLACE_RE =
@@ -74,7 +77,7 @@ function addMinutes(time24: string, minutes: number): string {
   return `${String(Math.floor(total / 60)).padStart(2, '0')}:${String(total % 60).padStart(2, '0')}`;
 }
 
-function findTime(line: string): FoundTime | null {
+function findTime(line: string, requireMarker = false): FoundTime | null {
   const range = RANGE_RE.exec(line);
   // A range is only a time range when it carries a time marker — a ":"
   // or an am/pm on at least one side. Bare "11-12" (a date range) and
@@ -83,7 +86,12 @@ function findTime(line: string): FoundTime | null {
   const rangeHasMarker =
     !!range &&
     (range[2] !== undefined || range[5] !== undefined || range[3] !== undefined || range[6] !== undefined);
-  if (range && rangeHasMarker) {
+  // Table rows (OCR) must never guess a missing AM/PM: a range whose
+  // marker was misread or lost ("5:30-7:00 FM", "5:30-7:00") is not a
+  // time at all — the row drops to "could not be read" instead of
+  // becoming a 5:30 AM alarm for a 5:30 PM class.
+  const rangeHasAmPm = !!range && (range[3] !== undefined || range[6] !== undefined);
+  if (range && rangeHasMarker && (!requireMarker || rangeHasAmPm)) {
     const endAmpm = range[6] ?? range[3];
     const startAmpm = range[3] ?? range[6];
     let start = to24(Number(range[1]), Number(range[2] ?? 0), startAmpm);
@@ -116,7 +124,9 @@ function findTime(line: string): FoundTime | null {
     }
   }
 
-  const h24 = H24_RE.exec(line);
+  // A bare 24-hour time ("08:00", "13:00") is a guess too when the
+  // table path requires a marker — skip it there, same as the range.
+  const h24 = requireMarker ? null : H24_RE.exec(line);
   if (h24) {
     const start = to24(Number(h24[1]), Number(h24[2]));
     if (start) {
@@ -282,16 +292,30 @@ function cleanTitle(text: string): string {
     .trim();
 }
 
-function parseLine(line: string, baseDate: Date): ParsedEvent | null {
+function parseLine(line: string, baseDate: Date, requireMarker = false): ParsedEvent | null {
   // The date is removed first, then the time is found exactly once in
   // the shortened line (S44) — its span is already in `rest` coordinates,
   // so no second findTime call is needed to re-locate it.
   let rest = line;
   const date = findDate(line, baseDate);
   if (date) rest = removeSpan(rest, date.span);
-  const time = findTime(rest);
+  const time = findTime(rest, requireMarker);
   if (!time) return null; // never hallucinate a time
   rest = removeSpan(rest, time.span);
+
+  // Table rooms are read BEFORE the repeat days: after the time is
+  // removed, a day code sits directly in front of the room number
+  // ("TTh 404 - NB"), and parseLetterCodes would read that number as
+  // a course number and refuse the day code. "CL 3" / "404 - NB" can
+  // never be a weekday or a title word, so pulling them out first is
+  // safe — the "Room 204" / place fallback below still runs after the
+  // repeat scan, so "Lab at Gym Mon" keeps its Monday.
+  let location = '';
+  const tableRoom = TABLE_ROOM_RE.exec(rest);
+  if (tableRoom) {
+    location = tableRoom[0].replace(/\s+/g, ' ');
+    rest = removeSpan(rest, [tableRoom.index, tableRoom.index + tableRoom[0].length]);
+  }
 
   // Repeat weekdays are read before the location is extracted, so a
   // trailing weekday ("Lab at Gym Mon") survives as repeat data instead
@@ -300,20 +324,21 @@ function parseLine(line: string, baseDate: Date): ParsedEvent | null {
   const repeat = findRepeat(rest);
   if (repeat.span) rest = removeSpan(rest, repeat.span);
 
-  let location = '';
-  const room = ROOM_RE.exec(rest);
-  if (room) {
-    location = room[0].replace(/\s+/g, ' ');
-    rest = removeSpan(rest, [room.index, room.index + room[0].length]);
-  } else {
-    const place = PLACE_RE.exec(rest) ?? AT_PLACE_RE.exec(rest);
-    if (place) {
-      location = (place[1] ?? place[0]).trim();
-      // "at Gym": the "at" belongs to the location phrase, not the title.
-      let start = place.index;
-      const atBefore = /\bat\s+$/i.exec(rest.slice(0, start));
-      if (atBefore) start = atBefore.index;
-      rest = removeSpan(rest, [start, place.index + place[0].length]);
+  if (!location) {
+    const room = ROOM_RE.exec(rest);
+    if (room) {
+      location = room[0].replace(/\s+/g, ' ');
+      rest = removeSpan(rest, [room.index, room.index + room[0].length]);
+    } else {
+      const place = PLACE_RE.exec(rest) ?? AT_PLACE_RE.exec(rest);
+      if (place) {
+        location = (place[1] ?? place[0]).trim();
+        // "at Gym": the "at" belongs to the location phrase, not the title.
+        let start = place.index;
+        const atBefore = /\bat\s+$/i.exec(rest.slice(0, start));
+        if (atBefore) start = atBefore.index;
+        rest = removeSpan(rest, [start, place.index + place[0].length]);
+      }
     }
   }
 
@@ -344,7 +369,11 @@ export interface ParseResult {
   droppedCount: number;
 }
 
-export function parseSchedule(text: string, baseDate: Date = new Date()): ParseResult {
+export function parseSchedule(
+  text: string,
+  baseDate: Date = new Date(),
+  options: { requireTimeMarker?: boolean } = {},
+): ParseResult {
   const lines = text.split(/\r?\n/);
   // Line cap: only the first MAX_PARSE_LINES lines are read.
   const overLineCap = lines.slice(MAX_PARSE_LINES).filter((line) => line.trim() !== '');
@@ -370,7 +399,7 @@ export function parseSchedule(text: string, baseDate: Date = new Date()): ParseR
   for (const rawLine of kept) {
     const line = rawLine.trim();
     if (!line) continue;
-    const event = parseLine(line, baseDate);
+    const event = parseLine(line, baseDate, options.requireTimeMarker ?? false);
     if (event) events.push(event);
     else unparsed.push(line);
   }
@@ -385,6 +414,77 @@ export function parseSchedule(text: string, baseDate: Date = new Date()): ParseR
  */
 export function parseScheduleText(text: string, baseDate: Date = new Date()): ParsedEvent[] {
   return parseSchedule(text, baseDate).events;
+}
+
+// --- Table rows from an OCR'd schedule photo (Cloud OCR, T3) ---
+
+// A table row starts with a subject code: "IS 3", "IT ELEC 2",
+// "RESEARCH 1", "GE 14".
+const TABLE_SUBJECT_CODE_RE = /^([A-Z]{2,}(?:\s+[A-Z]{2,})?\s*\d+)\s+/;
+// A trailing instructor name: "Salveron, Mark Andrew", "Abao, Niño".
+const TABLE_INSTRUCTOR_RE =
+  /\s+[A-ZÀ-ÿ][A-Za-zÀ-ÿ'’-]*,\s*[A-ZÀ-ÿ][A-Za-zÀ-ÿ'’-]+(?:\s+[A-ZÀ-ÿ][A-Za-zÀ-ÿ'’-]+)*\s*$/;
+// The Units column: one digit between the title and the day code,
+// e.g. the "3" in "... Society 3 TTh 5:30 ...". Longest day codes
+// first so "TTh" wins over "T".
+const TABLE_DAY_CODES = [...KNOWN_DAY_CODES].sort((a, b) => b.length - a.length).join('|');
+const TABLE_UNITS_RE = new RegExp(`\\s\\d(?=\\s+(?:${TABLE_DAY_CODES})\\s+\\d)`, 'gi');
+
+/**
+ * Reshape one OCR'd table row into the pasted-text shape the base
+ * parser already handles. Returns null for a row that looks like a
+ * class row (subject code up front) but carries no day code the parser
+ * would recognize — its days were misread, so it must drop to "could
+ * not be read" instead of becoming a wrong one-off event. Header rows
+ * ("Subject No. ...", "Third Year – Section A") need no special case:
+ * they carry no time and drop on their own.
+ */
+function normalizeTableLine(rawLine: string): string | null {
+  let line = rawLine.trim();
+  // Pipes and tabs are column separators, not title text.
+  line = line.replace(/[|\t]/g, ' ');
+  // "NN" is noon: "9:30-12:00 NN" reads as 9:30 AM–12:00 PM via the
+  // base parser's AM-fallback rule once it says PM.
+  line = line.replace(/\bNN\b/gi, 'PM');
+  // A day code split by OCR ("T Th") is still TTh.
+  line = line.replace(/\bT\s+Th\b/gi, 'TTh');
+  // The instructor is not part of the event title.
+  line = line.replace(TABLE_INSTRUCTOR_RE, '');
+  // The Units digit is not part of the event title either.
+  line = line.replace(TABLE_UNITS_RE, '');
+  // A class row with no recognizable day code is a misread, not a
+  // one-off: exclude it so it lands in `dropped`.
+  if (TABLE_SUBJECT_CODE_RE.test(line) && findRepeat(line).days.length === 0) return null;
+  // Subject code first, so the Home list reads like the schedule:
+  // "IS 3 — Gender & Society".
+  line = line.replace(TABLE_SUBJECT_CODE_RE, '$1 — ');
+  return line;
+}
+
+/**
+ * Parse OCR'd table text (one schedule row per line) into events.
+ * Same result shape as `parseSchedule`, with two table-only rules:
+ * a time range must carry AM/PM (a lost marker is never guessed),
+ * and a class row with no recognizable day code is dropped, never
+ * saved as a wrong event. Everything still goes through the
+ * preview-before-save draft cards — nothing here saves anything.
+ */
+export function parseScheduleTableText(text: string, baseDate: Date = new Date()): ParseResult {
+  const kept: string[] = [];
+  const excluded: string[] = [];
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const normalized = normalizeTableLine(line);
+    if (normalized === null) {
+      excluded.push(line);
+      continue;
+    }
+    kept.push(normalized);
+  }
+  const result = parseSchedule(kept.join('\n'), baseDate, { requireTimeMarker: true });
+  const dropped = [...result.dropped, ...excluded];
+  return { events: result.events, dropped, droppedCount: dropped.length };
 }
 
 /** "08:00" -> "8:00 AM". Returns the input unchanged if it is not HH:MM. */
