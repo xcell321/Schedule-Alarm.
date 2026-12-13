@@ -6,11 +6,12 @@ import * as Linking from 'expo-linking';
 import type { ParsedEvent, ScheduleEvent } from '../lib/types';
 import type { ScheduleOutcome } from '../lib/notifications';
 import { fileNameFromUri } from '../lib/attachment';
+import { clearOcrApiKey, loadOcrApiKey, readPhotoText, saveOcrApiKey } from '../lib/ocrSpace';
 import { newAlarm, newEventId } from '../lib/types';
 import { deriveEndTimeNextDay, durationWarning, fieldErrors, type EventField } from '../lib/validateEvent';
 import { requestDiscardConfirmation, shouldPromptDiscard } from '../lib/discardPrompt';
 import { toLocalIsoDate } from '../lib/dates';
-import { formatDateLong, parseSchedule } from '../lib/parseSchedule';
+import { formatDateLong, parseSchedule, parseScheduleTableText, type ParseResult } from '../lib/parseSchedule';
 import PrimaryButton from '../components/PrimaryButton';
 import SchedulingStatusBanner from '../components/SchedulingStatusBanner';
 import { colors, radius, shadow, spacing, WEEKDAYS_FULL, WEEKDAYS_SHORT } from '../theme';
@@ -55,6 +56,15 @@ export default function UploadScreen({ onBack, onSave, scheduleOutcome }: Props)
   const [parseFailed, setParseFailed] = useState(false);
   const [droppedLines, setDroppedLines] = useState<string[]>([]);
   const [savingIndex, setSavingIndex] = useState<number | null>(null);
+  /** Cloud OCR (T2/T4): the saved OCR.space key (null = demo key), the
+   * key field text, and the last save/clear outcome, shown in place. */
+  const [ocrKey, setOcrKey] = useState<string | null>(null);
+  const [keyInput, setKeyInput] = useState('');
+  const [keyStatus, setKeyStatus] = useState<string | null>(null);
+  /** A photo read is in flight — the drop zone waits for it. */
+  const [ocrReading, setOcrReading] = useState(false);
+  /** Demo-key notice after a read — the user sees which key was used. */
+  const [ocrNotice, setOcrNotice] = useState<string | null>(null);
   /** D13/W46: per-draft inline errors, keyed by stable draft id. */
   const [draftErrors, setDraftErrors] = useState<Record<string, Partial<Record<EventField, string>>>>({});
   /** D13/W47: focus targets for return-key chaining within a draft. */
@@ -86,6 +96,46 @@ export default function UploadScreen({ onBack, onSave, scheduleOutcome }: Props)
     requestDiscardConfirmation(isDirty, onBack);
   };
 
+  /** T2: the saved OCR key loads once, on mount — the field shows it
+   * masked, and a blank field means the shared demo key. */
+  useEffect(() => {
+    let cancelled = false;
+    void loadOcrApiKey().then((key) => {
+      if (cancelled) return;
+      setOcrKey(key);
+      setKeyInput(key ?? '');
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const saveKey = async () => {
+    const ok = await saveOcrApiKey(keyInput);
+    if (!ok) {
+      setKeyStatus('Could not save the key — try again.');
+      return;
+    }
+    const key = keyInput.trim() === '' ? null : keyInput.trim();
+    setOcrKey(key);
+    setKeyStatus(
+      key
+        ? 'Key saved — photo reading will use your key.'
+        : 'Key cleared — photo reading will use the shared demo key.',
+    );
+  };
+
+  const clearKey = async () => {
+    const ok = await clearOcrApiKey();
+    if (!ok) {
+      setKeyStatus('Could not clear the key — try again.');
+      return;
+    }
+    setOcrKey(null);
+    setKeyInput('');
+    setKeyStatus('Key cleared — photo reading will use the shared demo key.');
+  };
+
   const pickImage = async (fromCamera: boolean) => {
     try {
       // W25: the camera needs the camera permission, not the
@@ -113,18 +163,20 @@ export default function UploadScreen({ onBack, onSave, scheduleOutcome }: Props)
           return;
         }
       }
+      // T4: phone photos at full quality are often over the OCR.space
+      // free plan's 1 MB limit, so the pick is taken at 0.7 — still
+      // readable, small enough to send.
       const result = fromCamera
-        ? await ImagePicker.launchCameraAsync({ quality: 1 })
-        : await ImagePicker.launchImageLibraryAsync({ quality: 1 });
+        ? await ImagePicker.launchCameraAsync({ quality: 0.7 })
+        : await ImagePicker.launchImageLibraryAsync({ quality: 0.7 });
       if (!result.canceled && result.assets?.[0]?.uri) {
         const asset = result.assets[0];
         setAttached(asset.uri);
         setAttachedName(asset.fileName ?? fileNameFromUri(asset.uri));
-        Alert.alert(
-          'Photo attached',
-          'Photo text reading (OCR) is not wired up in this build yet — paste or type the schedule text below and the app will read the date and time.',
-        );
-        setShowTextInput(true);
+        // T4: the photo is read by Cloud OCR now — no more "not wired
+        // up" dead end. The text goes through the same editable draft
+        // cards as pasted text; nothing saves until the user taps Save.
+        void readPhoto(asset.uri);
       }
     } catch {
       Alert.alert('Could not open the picker', 'Try pasting the schedule as text instead.');
@@ -154,12 +206,38 @@ export default function UploadScreen({ onBack, onSave, scheduleOutcome }: Props)
     }
   };
 
-  const readText = () => {
-    if (!text.trim()) {
-      Alert.alert('Nothing to read', 'Paste or type your schedule first.');
-      return;
+  /** T4: read a schedule photo with Cloud OCR, then show the text as
+   * editable drafts — the same cards as pasted text. A failed read
+   * says so plainly and offers paste/type instead; it never fails
+   * silently and never saves anything on its own. */
+  const readPhoto = async (uri: string) => {
+    setOcrReading(true);
+    setOcrNotice(null);
+    try {
+      const result = await readPhotoText(uri, ocrKey);
+      if (result.ok) {
+        if (result.usedDemoKey) {
+          setOcrNotice('Read with the shared demo key — add your own free OCR key below for reliable reading.');
+        }
+        readOcrText(result.text);
+      } else {
+        Alert.alert('Could not read the photo', result.message);
+        setShowTextInput(true);
+      }
+    } catch {
+      Alert.alert(
+        'Could not read the photo',
+        'Something went wrong while reading the photo — try again, or paste the schedule as text.',
+      );
+      setShowTextInput(true);
+    } finally {
+      setOcrReading(false);
     }
-    const result = parseSchedule(text);
+  };
+
+  /** Shared by the paste path and the OCR path: turn parsed events
+   * into editable draft cards, and show what could not be read. */
+  const showParsed = (result: ParseResult) => {
     const list: ParsedEvent[] = result.events;
     setDroppedLines(result.dropped);
     if (list.length === 0) {
@@ -180,6 +258,21 @@ export default function UploadScreen({ onBack, onSave, scheduleOutcome }: Props)
         repeatWeekdays: p.repeatWeekdays ?? [],
       })),
     );
+  };
+
+  const readText = () => {
+    if (!text.trim()) {
+      Alert.alert('Nothing to read', 'Paste or type your schedule first.');
+      return;
+    }
+    showParsed(parseSchedule(text));
+  };
+
+  /** OCR text is a table (one row per line), so it goes through the
+   * table parser — the paste parser would miss NN rows and table
+   * rooms. The drafts are identical either way. */
+  const readOcrText = (ocrText: string) => {
+    showParsed(parseScheduleTableText(ocrText));
   };
 
   const saveDraft = async (draft: Draft, index: number) => {
@@ -299,6 +392,8 @@ export default function UploadScreen({ onBack, onSave, scheduleOutcome }: Props)
         {/* drop zone */}
         <Pressable
           onPress={() => pickImage(false)}
+          disabled={ocrReading}
+          accessibilityLabel="Upload a photo of your schedule"
           style={({ pressed }) => ({
             backgroundColor: colors.card,
             borderRadius: radius.lg,
@@ -320,6 +415,12 @@ export default function UploadScreen({ onBack, onSave, scheduleOutcome }: Props)
           <Text style={{ fontSize: 13, color: colors.muted, marginTop: 8 }} numberOfLines={1}>
             Attached: {attachedName ?? fileNameFromUri(attached)}
           </Text>
+        )}
+        {ocrReading && (
+          <Text style={{ fontSize: 13, color: colors.muted, marginTop: 8 }}>Reading photo…</Text>
+        )}
+        {ocrNotice && (
+          <Text style={{ fontSize: 13, color: colors.amberDark, marginTop: 8 }}>{ocrNotice}</Text>
         )}
 
         {/* option cards */}
@@ -345,6 +446,52 @@ export default function UploadScreen({ onBack, onSave, scheduleOutcome }: Props)
               <Text style={{ fontSize: 13, color: colors.muted, marginTop: 4 }}>{o.sub}</Text>
             </Pressable>
           ))}
+        </View>
+
+        {/* OCR API key — the photo is sent to OCR.space to be read, so
+         * the key lives here, where the feature is used. No key is ever
+         * hardcoded: blank means the shared demo key. */}
+        <View
+          style={{
+            backgroundColor: colors.card,
+            borderRadius: radius.lg,
+            borderWidth: 1,
+            borderColor: colors.border,
+            padding: 16,
+            marginTop: 4,
+            ...shadow,
+          }}
+        >
+          <Text style={{ fontSize: 14, fontWeight: '600', color: colors.ink }}>OCR API key</Text>
+          <Text style={{ fontSize: 13, color: colors.muted, marginTop: 4, lineHeight: 19 }}>
+            Photo reading sends the photo to OCR.space. Get your own free key at ocr.space/ocrapi/freekey — without
+            one, the shared demo key is used and may be rate-limited.
+          </Text>
+          <TextInput
+            value={keyInput}
+            accessibilityLabel="OCR API key"
+            onChangeText={setKeyInput}
+            placeholder="Paste your OCR.space key"
+            placeholderTextColor={colors.muted}
+            secureTextEntry
+            autoCapitalize="none"
+            autoCorrect={false}
+            style={[field, { marginTop: 12 }]}
+          />
+          <View style={{ flexDirection: 'row', marginTop: 12 }}>
+            <View style={{ flex: 1, marginRight: 8 }}>
+              <PrimaryButton title="Save key" onPress={() => void saveKey()} />
+            </View>
+            <View style={{ flex: 1 }}>
+              <PrimaryButton title="Clear key" variant="secondary" onPress={() => void clearKey()} />
+            </View>
+          </View>
+          {keyStatus && (
+            <Text style={{ fontSize: 13, color: colors.muted, marginTop: 8 }}>{keyStatus}</Text>
+          )}
+          <Text style={{ fontSize: 13, color: colors.muted, marginTop: 8 }}>
+            {ocrKey ? 'Your key is saved on this phone.' : 'No key saved — using the shared demo key.'}
+          </Text>
         </View>
 
         {/* text input */}
@@ -595,7 +742,7 @@ export default function UploadScreen({ onBack, onSave, scheduleOutcome }: Props)
           </View>
         ))}
         <Text style={{ fontSize: 13, color: colors.muted, textAlign: 'center', marginTop: 16 }}>
-          No account needed · Works offline
+          No account needed · Works offline — photo reading needs internet
         </Text>
       </ScrollView>
       </KeyboardAvoidingView>

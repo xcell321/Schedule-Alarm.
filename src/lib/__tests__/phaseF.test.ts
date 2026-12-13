@@ -177,3 +177,37 @@ test('F6: app.json references the shipped splash icon and drops dead userInterfa
     'the referenced splash icon is actually shipped',
   );
 });
+
+// --- F7 (Cloud OCR, T4): photo reading is wired, key field exists ---
+
+test('F7: picks are taken at 0.7 quality so the photo fits the 1 MB free OCR limit', () => {
+  const src = read('src/screens/UploadScreen.tsx');
+  assert.match(src, /launchCameraAsync\(\{ quality: 0\.7 \}\)/);
+  assert.match(src, /launchImageLibraryAsync\(\{ quality: 0\.7 \}\)/);
+  assert.ok(!src.includes('quality: 1'), 'no full-quality pick survives');
+});
+
+test('F7: the photo dead end is gone — a picked photo is read by OCR, not refused', () => {
+  const src = read('src/screens/UploadScreen.tsx');
+  assert.ok(!src.includes('Photo text reading (OCR) is not wired up'), 'no photo dead end');
+  assert.match(src, /readPhotoText\(uri, ocrKey\)/);
+  assert.match(src, /readOcrText\(result\.text\)/);
+  // The OCR result goes through the same editable drafts as pasted
+  // text — nothing saves straight from a photo.
+  assert.match(src, /readOcrText = \(ocrText: string\) => \{\s*showParsed\(parseScheduleTableText\(ocrText\)\);/);
+});
+
+test('F7: the OCR API key field exists, masked, with save and clear', () => {
+  const src = read('src/screens/UploadScreen.tsx');
+  assert.match(src, /OCR API key/);
+  assert.match(src, /loadOcrApiKey\(\)/);
+  assert.match(src, /saveOcrApiKey\(keyInput\)/);
+  assert.match(src, /clearOcrApiKey\(\)/);
+  assert.match(src, /secureTextEntry/);
+  assert.match(src, /shared demo key/);
+});
+
+test('F7: the offline line carries the OCR exception — photo reading needs internet', () => {
+  const src = read('src/screens/UploadScreen.tsx');
+  assert.match(src, /Works offline — photo reading needs internet/);
+});
